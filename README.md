@@ -2,7 +2,7 @@
 
 ZhenxinHex 是一套面向熟人开黑与社区内战的纯 Rust 桌面与服务端方案，涵盖自定义对局采集、去重汇总、服务端统一评分、排行榜展示与带约束均衡分组。
 
-> 业务接口统一为 `/api/v2`，健康检查保留 `/api/health`。共享房间和候补需要同时更新客户端与服务端。已有 v0.2.0 数据请先阅读[隔离迁移与回退步骤](docs/DEPLOYMENT.md)，不要直接在原库启动新镜像。
+> **v0.4.0** 沿用 `/api/v2` 和 `/api/health`。使用共享房间和候补，请先升级服务端，再升级房主和参与者的客户端。已有 v0.2.0 数据请先阅读[隔离迁移与回退步骤](docs/DEPLOYMENT.md)，不要直接在原库启动新镜像。
 
 ## 项目组成
 
@@ -32,7 +32,7 @@ ZhenxinHex 是一套面向熟人开黑与社区内战的纯 Rust 桌面与服务
 
 ### 1. 启动同步服务端（Docker Compose，全新空目录）
 
-建议将 Compose 的镜像固定到明确发布标签（如 `ghcr.io/jxqg/zhenxinhex-server:v0.3.0`）或核验后的镜像摘要；也可从源码本地构建。
+建议将 Compose 的镜像固定到明确发布标签（如 `ghcr.io/jxqg/zhenxinhex-server:v0.4.0`）或核验后的镜像摘要；也可从源码本地构建。
 
 ```bash
 cp .env.example .env

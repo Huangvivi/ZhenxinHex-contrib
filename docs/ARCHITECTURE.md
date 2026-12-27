@@ -1,6 +1,6 @@
 # ZhenxinHex 架构与算法说明
 
-> 适用版本：v0.3.0。算法和参数见[评分方案](RATING_V2.md)，迁移与回退见[部署指南](DEPLOYMENT.md)。
+> 适用版本：v0.4.0。算法和参数见[评分方案](RATING_V2.md)，迁移与回退见[部署指南](DEPLOYMENT.md)。
 
 ## 1. 整体架构
 
@@ -65,6 +65,11 @@ V2 使用 [002_rating_v2.sql](../crates/zhenxin-server/migrations/002_rating_v2.
 | 成员 | `GET /players/{id}/record`、`GET /matches/{platform}/{gameId}` | 战绩、趋势、资格原因、奖章及评分解释 |
 | 成员 | `POST /lobby/resolve`、`POST /lobby/balance` | 解析账号身份，传入房间及约束，取回预测和分组 |
 | 成员 | `POST /lobby/registrations`、`GET` 或 `DELETE /lobby/registrations/{id}` | 登记内战、查询当前状态或取消尚未过期的未关联登记 |
+| 成员 | `POST /rooms/sessions`、`DELETE /rooms/sessions/me` | 创建或注销内存会话；签发后，房间请求除 Bearer 外还需 `X-Room-Session` |
+| 成员 | `GET /rooms`、`GET /rooms/{id}` | 同区房间列表、实际席位、共享方案与候补队列 |
+| 成员 | `POST /rooms/{id}/queue`、`DELETE /rooms/{id}/queue/me`、`PUT /rooms/{id}/offer`、`PUT /rooms/{id}/rest` | 加入或退出候补、回复叫号、标记休息或释放保留位；房主可指定成员休息 |
+| 房主 | `POST /rooms`、`PUT /rooms/{id}/heartbeat`、`DELETE /rooms/{id}` | 发布、续期或关闭房间 |
+| 房主 | `POST /rooms/{id}/balance`、`PUT /rooms/{id}/plan`、`POST /rooms/{id}/call` | 自动分队、共享指定试算方案、按排队顺序叫号 |
 | 管理员 | `PATCH` 或 `DELETE /roster/players/{id}`、`POST /roster/players/{id}/accounts`、`DELETE /roster/accounts/{puuid}?expectedPlayerId={id}` | 维护名单和账号。解绑时核对编辑区的当前归属，归属变化返回 `409` |
 | 管理员 | `GET /admin/reviews`、`GET /admin/guests`、`GET /admin/rating-rules`、`GET /admin/audit` | 审核、访客、规则与审计 |
 | 管理员 | `PATCH /admin/matches/{platform}/{id}/decision`、`PUT /admin/matches/{platform}/{id}/participants/{slot}/identity` | 提交资格变更或单局纠正，必须附原因 |
