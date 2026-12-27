@@ -32,6 +32,8 @@ use zhenxin_lcu::{
     Friend, GameAssetCatalog, Summoner,
 };
 
+mod collaboration;
+
 const PENDING_HISTORY_NOTICE: &str = "已提交历史变更，待管理员试算并发布";
 const POLL_INTERVAL_SECS: u64 = 5;
 const INGEST_BATCH_SIZE: usize = 20;
@@ -48,10 +50,24 @@ pub struct RuntimeHandle {
 
 impl RuntimeHandle {
     /// 启动后台 Tokio 线程并立即执行初始连接检测。
-    pub fn start(initial_cfg: AppConfig) -> Self {
+    pub fn start(initial_cfg: AppConfig, cx: &gpui::App) -> Self {
         let (cmd_tx, cmd_rx) = tokio_mpsc::unbounded_channel();
         let (event_tx, event_rx) = mpsc::channel();
         let cached_roster = load_roster_cache(&initial_cfg.server_url);
+        let (quit_tx, quit_rx) = tokio::sync::oneshot::channel();
+        let (finished_tx, finished_rx) = tokio::sync::oneshot::channel();
+        let mut shutdown = Some((quit_tx, finished_rx));
+        // App 级回调在主窗口先关闭时也有效。GPUI 为退出钩子设置了独立超时。
+        cx.on_app_quit(move |_| {
+            let shutdown = shutdown.take();
+            async move {
+                if let Some((quit, finished)) = shutdown {
+                    let _ = quit.send(());
+                    let _ = finished.await;
+                }
+            }
+        })
+        .detach();
 
         thread::Builder::new()
             .name("zhenxinhex-runtime".to_string())
@@ -72,7 +88,8 @@ impl RuntimeHandle {
                     }
                 };
                 rt.block_on(async move {
-                    run_loop(initial_cfg, cached_roster, cmd_rx, event_tx).await;
+                    run_loop(initial_cfg, cached_roster, cmd_rx, event_tx, quit_rx).await;
+                    let _ = finished_tx.send(());
                 });
             })
             .expect("启动 ZhenxinHex 后台线程失败");
@@ -127,6 +144,8 @@ enum SyncKind {
 }
 
 enum InternalMsg {
+    RoomUpdate(u64, crate::community::RoomUpdate),
+    Report(u64, Box<zhenxin_core::MatchDetailResponse>),
     RosterFetched {
         config_gen: u64,
         req_id: u64,
@@ -144,7 +163,7 @@ enum InternalMsg {
     LobbyChecked {
         config_gen: u64,
         req_id: u64,
-        result: Result<Option<Vec<LobbyMemberQuery>>, String>,
+        result: Result<Option<Box<zhenxin_lcu::RoomSnapshot>>, String>,
     },
     LobbyScored {
         config_gen: u64,
@@ -209,6 +228,7 @@ enum InternalMsg {
 }
 
 struct WorkerState {
+    collaboration: collaboration::Collaboration,
     config_gen: u64,
     server_probe_seq: u64,
     server_probe_in_flight: bool,
@@ -275,6 +295,7 @@ impl WorkerState {
         let client = build_client(&cfg.server_url, effective_token);
         let admin_client = build_client(&cfg.server_url, &admin_token);
         Self {
+            collaboration: collaboration::Collaboration::new(&cfg),
             config_gen: 1,
             server_probe_seq: 0,
             server_probe_in_flight: false,
@@ -602,6 +623,7 @@ impl WorkerState {
                 self.clear_live_lobby();
             }
             self.emit(AppEvent::LcuUpdated(self.lcu.clone()));
+            self.update_collaboration();
             return;
         };
 
@@ -632,6 +654,7 @@ impl WorkerState {
             self.clear_live_lobby();
         }
         self.emit(AppEvent::LcuUpdated(self.lcu.clone()));
+        self.update_collaboration();
         if phase == "Lobby" {
             self.spawn_resolve_lobby();
         }
@@ -794,11 +817,13 @@ impl WorkerState {
         let req_id = self.lobby_req_id;
         let itx = self.internal_tx.clone();
         tokio::spawn(async move {
-            let result = get_custom_lobby_members().await;
+            let result = zhenxin_lcu::get_room_snapshot().await;
             let _ = itx.send(InternalMsg::LobbyChecked {
                 config_gen,
                 req_id,
-                result: result.map_err(|e| e.to_string()),
+                result: result
+                    .map(|snapshot| snapshot.map(Box::new))
+                    .map_err(|e| e.to_string()),
             });
         });
     }
@@ -1365,6 +1390,15 @@ impl WorkerState {
 
     fn handle_command(&mut self, cmd: AppCommand) {
         match cmd {
+            AppCommand::RoomAction(action) => self.collaboration.send(action),
+            AppCommand::RoomPreferences {
+                auto_publish,
+                auto_balance,
+            } => {
+                self.collaboration.input.auto_publish = auto_publish;
+                self.collaboration.input.auto_balance = auto_balance;
+                self.update_collaboration();
+            }
             AppCommand::ReloadConfig {
                 config_gen,
                 server_url,
@@ -1387,6 +1421,7 @@ impl WorkerState {
                 self.auto_sync = auto_sync;
                 self.uploader_name = uploader_name.trim().to_string();
                 if endpoint_changed {
+                    self.collaboration.stop();
                     self.cached_roster = load_roster_cache(&self.server_url);
                     self.online_publication = None;
                     self.lobby_scoring = None;
@@ -1408,6 +1443,7 @@ impl WorkerState {
                 };
                 self.client = build_client(&self.server_url, effective_token);
                 self.admin_client = build_client(&self.server_url, &self.admin_token);
+                self.update_collaboration();
                 self.spawn_test_server();
                 self.spawn_verify_admin();
                 self.spawn_refresh_roster();
@@ -1419,6 +1455,7 @@ impl WorkerState {
                 let turned_on = !self.auto_sync && auto_sync;
                 self.auto_sync = auto_sync;
                 self.uploader_name = uploader_name.trim().to_string();
+                self.update_collaboration();
                 if turned_on {
                     self.maybe_trigger_pending_self_sync();
                 }
@@ -1882,6 +1919,7 @@ async fn run_loop(
     cached_roster: Option<RosterResponse>,
     mut cmd_rx: tokio_mpsc::UnboundedReceiver<AppCommand>,
     event_tx: Sender<AppEvent>,
+    mut quit: tokio::sync::oneshot::Receiver<()>,
 ) {
     let (internal_tx, mut internal_rx) = tokio_mpsc::unbounded_channel();
     let mut state = WorkerState::new(initial_cfg, cached_roster, event_tx, internal_tx);
@@ -1897,7 +1935,10 @@ async fn run_loop(
             let _ = itx.send(InternalMsg::AutoCheckUpdateTimer);
         });
     }
-    state.poll_lcu().await;
+    tokio::select! {
+        _ = &mut quit => return,
+        _ = state.poll_lcu() => {}
+    }
 
     let mut tick = interval(Duration::from_secs(POLL_INTERVAL_SECS));
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -1906,15 +1947,22 @@ async fn run_loop(
 
     loop {
         tokio::select! {
+            _ = &mut quit => break,
             _ = tick.tick() => {
-                state.poll_lcu().await;
+                tokio::select! {
+                    _ = &mut quit => break,
+                    _ = state.poll_lcu() => {}
+                }
                 state.maybe_schedule_reconnect_probe(Instant::now());
             }
-            Some(cmd) = cmd_rx.recv() => {
+            command = cmd_rx.recv() => {
+                let Some(cmd) = command else { break; };
                 state.handle_command(cmd);
             }
             Some(msg) = internal_rx.recv() => {
                 match msg {
+                    InternalMsg::RoomUpdate(generation, update) => state.room_update(generation, update),
+                    InternalMsg::Report(generation, detail) => state.report_ready(generation, detail),
                     InternalMsg::RosterFetched {
                         config_gen,
                         req_id,
@@ -1958,6 +2006,7 @@ async fn run_loop(
                                 });
                             }
                         }
+                        state.update_collaboration();
                     }
                     InternalMsg::RefreshRosterOnly { config_gen } => {
                         if config_gen == state.config_gen {
@@ -1970,8 +2019,18 @@ async fn run_loop(
                         }
                     }
                     InternalMsg::LobbyChecked { config_gen, req_id, result } => {
-                        if config_gen == state.config_gen {
-                            state.on_lobby_checked(req_id, result);
+                        if config_gen == state.config_gen && req_id > state.last_lobby_check_id {
+                            if let Ok(snapshot) = &result {
+                                state.collaboration.input.observed = req_id;
+                                state.collaboration.input.snapshot = snapshot.as_deref().cloned();
+                                state.update_collaboration();
+                                if let Some(snapshot) = snapshot {
+                                    state.emit(AppEvent::SeatsObserved {
+                                        config_gen, req_id, snapshot: snapshot.clone(),
+                                    });
+                                }
+                            }
+                            state.on_lobby_checked(req_id, result.map(|s| s.map(|v|v.members)));
                         }
                     }
                     InternalMsg::LobbyScored { config_gen, req_id, publication, result } => {
@@ -2229,6 +2288,7 @@ async fn run_loop(
             else => break,
         }
     }
+    state.collaboration.shutdown().await;
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -3070,6 +3130,7 @@ mod tests {
             "甲#0001",
             &ApiError {
                 status: Some(503),
+                code: None,
                 message: "服务暂不可用".to_string(),
                 retryable: true,
             },
@@ -3095,6 +3156,7 @@ mod tests {
             "乙#0002",
             &ApiError {
                 status: Some(401),
+                code: None,
                 message: "令牌无效".to_string(),
                 retryable: false,
             },
@@ -3103,6 +3165,7 @@ mod tests {
             "乙#0002",
             &ApiError {
                 status: Some(403),
+                code: None,
                 message: "无权限".to_string(),
                 retryable: false,
             },

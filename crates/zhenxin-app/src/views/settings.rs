@@ -24,6 +24,7 @@ pub type ThemeCb = Rc<dyn Fn(ThemePreference, &mut Window, &mut App)>;
 pub type AccentCb = Rc<dyn Fn(AccentPreset, &mut Window, &mut App)>;
 pub type DensityCb = Rc<dyn Fn(UiDensity, &mut Window, &mut App)>;
 pub type MirrorCb = Rc<dyn Fn(GithubMirrorPreset, &mut Window, &mut App)>;
+pub type RoomSettingCb = Rc<dyn Fn(&'static str, bool, &mut Window, &mut App)>;
 
 /// 设置视图输入控件。
 pub struct SettingsInputs<'a> {
@@ -36,6 +37,7 @@ pub struct SettingsInputs<'a> {
 
 /// 设置视图回调。
 pub struct SettingsCallbacks {
+    pub on_room_setting: RoomSettingCb,
     pub on_save_and_test: ActionCb,
     pub on_test_only: ActionCb,
     pub on_verify_admin: ActionCb,
@@ -592,6 +594,80 @@ pub fn render_settings_view(
                 ),
         );
 
+    let room_card = card(palette, density)
+        .flex()
+        .flex_col()
+        .gap(px(density.gap))
+        .child(section_title("同服房间与提醒", palette, density))
+        .children(
+            [
+                (
+                    "auto_publish_room",
+                    cfg.auto_publish_room,
+                    "作为房主自动发布房间",
+                    "同服玩家可查看房间成员并排队候补",
+                ),
+                (
+                    "auto_balance",
+                    cfg.auto_balance,
+                    "自动分队",
+                    "初次组房按偶数人数预分队，满 10 人后换边保留方案",
+                ),
+                (
+                    "show_team_overlay",
+                    cfg.show_team_overlay,
+                    "显示分队浮窗",
+                    "在独立窗口对照方案与实际站位",
+                ),
+                (
+                    "show_postgame",
+                    cfg.show_postgame,
+                    "显示赛后面板",
+                    "对局结束后显示本局信息",
+                ),
+                (
+                    "queue_notifications",
+                    cfg.queue_notifications,
+                    "候补通知",
+                    "轮到你补位时提醒确认",
+                ),
+            ]
+            .into_iter()
+            .map(|(key, checked, title, hint)| {
+                let change = cb.on_room_setting.clone();
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(155.))
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .text_size(px(density.fs_base))
+                            .text_color(palette.text_primary)
+                            .child(title)
+                            .child(
+                                div()
+                                    .text_size(px(density.fs_xs))
+                                    .text_color(palette.text_muted)
+                                    .child(hint),
+                            ),
+                    )
+                    .child(
+                        Switch::new(key)
+                            .checked(checked)
+                            .label_side(Side::Left)
+                            .label(if checked { "开启" } else { "关闭" })
+                            .on_click(move |value, w, cx| change(key, *value, w, cx)),
+                    )
+            }),
+        );
+
     let cache_card = card(palette, density)
         .flex()
         .flex_col()
@@ -714,6 +790,7 @@ pub fn render_settings_view(
         .child(conn_card)
         .child(appearance_card)
         .child(behavior_card)
+        .child(room_card)
         .child(cache_card)
         .child(update_card)
         .child(about_card)

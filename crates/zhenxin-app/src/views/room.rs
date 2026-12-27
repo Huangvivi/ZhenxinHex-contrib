@@ -3,6 +3,7 @@
 //! 左侧为模式成员池（支持锁蓝/锁红、同队/拆开约束、±25 临时改分与访客快捷录入），
 //! 右侧为 5v5 蓝红对称阵营沙盘、预测胜率天平条、多方案切换与约束标签区。
 
+use crate::community::{Community, TeamBoard};
 use crate::state::{RoomMode, RoomViewState, RosterState, MAX_SCORE_NUDGE, SCORE_NUDGE_STEP};
 use crate::theme::{DensityMetrics, Palette};
 use crate::ui::{badge_pill_sized, confidence_badge};
@@ -18,6 +19,8 @@ use gpui::{
 use std::collections::HashSet;
 use std::rc::Rc;
 use zhenxin_core::{PlayerProfile, ResolvedLobbyMember, TeamPlan, TeamSummary};
+
+const WAITING_FOR_RESULT: &str = "上局尚未结算 · 可手动重算";
 
 type RoomModeCb = Rc<dyn Fn(RoomMode, &mut Window, &mut App)>;
 type QuickAddCb = Rc<dyn Fn(ResolvedLobbyMember, &mut Window, &mut App)>;
@@ -41,6 +44,7 @@ pub struct RoomCallbacks {
     pub on_cycle_plan: I32Cb,
     pub on_select_plan: UsizeCb,
     pub on_copy_plan: ActionCb,
+    pub on_publish_plan: ActionCb,
 }
 
 /// 渲染左-右分屏 5v5 房间分队战术沙盘。
@@ -52,6 +56,7 @@ pub fn render_room_view(
     enrolling_puuids: &HashSet<String>,
     palette: Palette,
     density: DensityMetrics,
+    community: &Community,
     cb: RoomCallbacks,
 ) -> Div {
     let members = state.active_members(&roster.players);
@@ -67,6 +72,23 @@ pub fn render_room_view(
     let on_clear_c = cb.on_clear_constraints.clone();
     let on_compute = cb.on_compute.clone();
     let on_copy = cb.on_copy_plan.clone();
+    let on_publish = cb.on_publish_plan.clone();
+    let current = community.current();
+    let shared =
+        current.and_then(|room| room.plan.as_ref().filter(|plan| plan.round == room.round));
+    let can_publish = !community.unsupported
+        && community.is_host
+        && community.can_publish
+        && state.mode == RoomMode::Live
+        && !state.balancing
+        && state.plans.get(state.current_plan_idx).is_some();
+    let board = community.board.as_ref().filter(|board| {
+        state.mode == RoomMode::Live
+            && match shared {
+                Some(plan) => board.round == plan.round && board.plan == plan.plan,
+                None => state.plans.is_empty(),
+            }
+    });
     let has_constraints = !state.constraints.locked_blue.is_empty()
         || !state.constraints.locked_red.is_empty()
         || !state.constraints.same_team.is_empty()
@@ -185,7 +207,7 @@ pub fn render_room_view(
                         if state.balancing {
                             "计算中…"
                         } else {
-                            "计算分队方案"
+                            "计算个人方案"
                         },
                         palette.accent,
                         palette.accent_fg,
@@ -198,13 +220,25 @@ pub fn render_room_view(
                 .when(online && !state.plans.is_empty(), |el| {
                     el.child(action_btn(
                         "room-copy-top",
-                        "复制方案",
+                        "复制个人方案",
                         palette.bg_elevated,
                         palette.text_primary,
                         palette.bg_hover,
                         palette.border,
                         density,
                         move |w, cx| on_copy(w, cx),
+                    ))
+                })
+                .when(can_publish, |el| {
+                    el.child(action_btn(
+                        "room-publish-plan",
+                        "发布当前试算",
+                        palette.accent_soft,
+                        palette.accent,
+                        palette.bg_hover,
+                        palette.border,
+                        density,
+                        move |w, cx| on_publish(w, cx),
                     ))
                 }),
         );
@@ -227,6 +261,19 @@ pub fn render_room_view(
     }
     if members.iter().any(|m| m.games_count == 0) {
         info = info.child("有新人尚无计分记录，预测仅供参考");
+    }
+    if state.mode == RoomMode::Live
+        && shared.is_none()
+        && community.board.as_ref().is_some_and(|board| {
+            board.waiting && state.plans.get(state.current_plan_idx) == Some(&board.plan)
+        })
+    {
+        info = info.child(badge_pill_sized(
+            WAITING_FOR_RESULT,
+            palette.amber_soft,
+            palette.amber,
+            badge_fs,
+        ));
     }
     if !state.score_overrides.is_empty() || members.len() != 10 && !members.is_empty() {
         info = info.child(badge_pill_sized(
@@ -309,6 +356,9 @@ pub fn render_room_view(
             &cb,
         ));
     }
+    if let Some(board) = board {
+        root = root.child(render_board(board, shared.is_some(), palette, density));
+    }
 
     let split = div()
         .w_full()
@@ -326,9 +376,157 @@ pub fn render_room_view(
             density,
             &cb,
         ))
-        .child(render_sandbox_panel(state, &members, palette, density, &cb));
+        .child(render_sandbox_panel(
+            state,
+            &members,
+            palette,
+            density,
+            &cb,
+            board.is_some() && shared.is_none(),
+        ));
 
     root.child(split)
+}
+
+fn position_label(position: Option<&str>) -> &'static str {
+    match position {
+        Some("blue") => "蓝方",
+        Some("red") => "红方",
+        Some("spectator") => "观战",
+        Some("away") => "不在房间",
+        _ => "未知",
+    }
+}
+
+fn render_board(board: &TeamBoard, shared: bool, palette: Palette, density: DensityMetrics) -> Div {
+    let sides = [
+        (
+            "蓝方方案",
+            &board.plan.blue,
+            "blue",
+            palette.blue,
+            palette.blue_team_bg,
+        ),
+        (
+            "红方方案",
+            &board.plan.red,
+            "red",
+            palette.red,
+            palette.red_team_bg,
+        ),
+    ];
+    card(palette, density)
+        .flex()
+        .flex_col()
+        .gap(px(density.gap_sm))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .flex_wrap()
+                .gap_2()
+                .child(section_title(
+                    if shared {
+                        "房间共享方案"
+                    } else {
+                        "个人自动分队"
+                    },
+                    palette,
+                    density,
+                ))
+                .when(shared, |el| {
+                    el.child(badge_pill_sized(
+                        format!("第 {} 轮", board.round),
+                        palette.accent_soft,
+                        palette.accent,
+                        density.fs_xs,
+                    ))
+                })
+                .when(board.waiting, |el| {
+                    el.child(badge_pill_sized(
+                        WAITING_FOR_RESULT,
+                        palette.amber_soft,
+                        palette.amber,
+                        density.fs_xs,
+                    ))
+                }),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap(px(density.gap_sm))
+                .children(
+                    sides
+                        .into_iter()
+                        .map(|(title, team, expected, accent, tint)| {
+                            div()
+                                .flex_1()
+                                .min_w(px(155.))
+                                .rounded(px(density.radius))
+                                .border_1()
+                                .border_color(palette.border)
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .px_2()
+                                        .py_1()
+                                        .bg(tint)
+                                        .text_size(px(density.fs_sm))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(accent)
+                                        .child(title),
+                                )
+                                .children(team.members.iter().map(|m| {
+                                    let actual = board.positions.get(&m.id).map(String::as_str);
+                                    let mine = !board.my_key.is_empty() && board.my_key == m.id;
+                                    let color = match actual {
+                                        Some(pos) if pos == expected => palette.green,
+                                        Some("red" | "blue" | "spectator" | "away") => {
+                                            palette.amber
+                                        }
+                                        _ => palette.text_muted,
+                                    };
+                                    div()
+                                        .px_2()
+                                        .py_1()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .border_t_1()
+                                        .border_color(palette.border)
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_size(px(density.fs_sm))
+                                                .text_color(if mine {
+                                                    palette.accent
+                                                } else {
+                                                    palette.text_primary
+                                                })
+                                                .child(m.name.clone()),
+                                        )
+                                        .when(mine, |el| {
+                                            el.child(badge_pill_sized(
+                                                "我",
+                                                palette.accent_soft,
+                                                palette.accent,
+                                                density.fs_xs,
+                                            ))
+                                        })
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .text_size(px(density.fs_xs))
+                                                .text_color(color)
+                                                .child(format!("实际：{}", position_label(actual))),
+                                        )
+                                }))
+                        }),
+                ),
+        )
 }
 
 fn mode_chip(
@@ -823,6 +1021,7 @@ fn render_sandbox_panel(
     palette: Palette,
     density: DensityMetrics,
     cb: &RoomCallbacks,
+    auto_board_visible: bool,
 ) -> Div {
     let mut panel = div()
         .flex_1()
@@ -1009,11 +1208,12 @@ fn render_sandbox_panel(
                 .flex()
                 .flex_col()
                 .gap(px(density.gap))
+                .child(section_title("个人试算 · 未共享", palette, density))
                 .child(prob_bar)
                 .child(teams)
                 .child(footer),
         );
-    } else {
+    } else if !auto_board_visible {
         panel = panel.child(
             card(palette, density)
                 .py_10()
@@ -1303,6 +1503,16 @@ pub fn format_plan_for_clipboard(plan: &TeamPlan, idx: usize, total: usize) -> S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn board_positions_do_not_infer_seats_from_team_assignments() {
+        assert_eq!(position_label(Some("blue")), "蓝方");
+        assert_eq!(position_label(Some("red")), "红方");
+        assert_eq!(position_label(Some("spectator")), "观战");
+        assert_eq!(position_label(Some("away")), "不在房间");
+        assert_eq!(position_label(Some("unknown")), "未知");
+        assert_eq!(position_label(None), "未知");
+    }
 
     #[test]
     fn v2_special_plans_are_visible_even_beyond_first_page() {

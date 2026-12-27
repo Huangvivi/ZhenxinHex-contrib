@@ -11,6 +11,12 @@ pub enum ApiError {
     Unauthorized,
     #[error("需要管理员权限")]
     Forbidden,
+    #[error("房间会话无效或已过期")]
+    RoomSession,
+    #[error("没有执行此房间操作的权限")]
+    RoomPermission,
+    #[error("房间服务繁忙，请稍后重试")]
+    RoomCapacity,
     #[error("未找到记录")]
     Missing,
     #[error("{0}")]
@@ -33,7 +39,8 @@ impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let status = match &self {
             Self::Unauthorized => StatusCode::UNAUTHORIZED,
-            Self::Forbidden => StatusCode::FORBIDDEN,
+            Self::Forbidden | Self::RoomSession | Self::RoomPermission => StatusCode::FORBIDDEN,
+            Self::RoomCapacity => StatusCode::TOO_MANY_REQUESTS,
             Self::Missing => StatusCode::NOT_FOUND,
             Self::Bad(_) => StatusCode::BAD_REQUEST,
             Self::Conflict | Self::ConflictMsg(_) => StatusCode::CONFLICT,
@@ -50,6 +57,11 @@ impl IntoResponse for ApiError {
         } else {
             self.to_string()
         };
-        (status, Json(json!({"error":message}))).into_response()
+        let body = match self {
+            Self::RoomSession => json!({"error":message,"code":"ROOM_SESSION_INVALID"}),
+            Self::RoomPermission => json!({"error":message,"code":"ROOM_PERMISSION_DENIED"}),
+            _ => json!({"error":message}),
+        };
+        (status, Json(body)).into_response()
     }
 }

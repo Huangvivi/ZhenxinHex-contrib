@@ -245,6 +245,13 @@ pub fn resolve(db: &Connection, req: LobbyResolveRequest) -> Result<LobbyResolve
 }
 
 pub fn balance(db: &Connection, req: BalanceRequest) -> Result<BalanceResponse> {
+    balance_with_accounts(db, req).map(|(response, _)| response)
+}
+
+pub(crate) fn balance_with_accounts(
+    db: &Connection,
+    req: BalanceRequest,
+) -> Result<(BalanceResponse, HashMap<String, String>)> {
     let current = active(db)?;
     if req.run_id != current.id || req.roster_revision != current.roster_revision {
         return Err(ApiError::Conflict);
@@ -286,6 +293,7 @@ pub fn balance(db: &Connection, req: BalanceRequest) -> Result<BalanceResponse> 
     }
     let mut keys = HashMap::new();
     let mut external = HashMap::new();
+    let mut accounts = HashMap::new();
     let mut members = Vec::new();
     for m in resolved.members {
         let (key, id) = m.player_id.map_or_else(
@@ -295,6 +303,7 @@ pub fn balance(db: &Connection, req: BalanceRequest) -> Result<BalanceResponse> 
         if keys.insert(key.clone(), id.clone()).is_some() {
             return Err(ApiError::Bad("房间中同一实际玩家出现多次".into()));
         }
+        accounts.insert(key.clone(), m.puuid);
         external.insert(id.clone(), key.clone());
         let adjustment = req.adjustments.get(&key).copied().unwrap_or_default();
         if !(-1000..=1000).contains(&adjustment) || adjustment % 25 != 0 {
@@ -358,10 +367,13 @@ pub fn balance(db: &Connection, req: BalanceRequest) -> Result<BalanceResponse> 
             m.id = external.get(&m.id).ok_or(ApiError::Internal)?.clone();
         }
     }
-    Ok(BalanceResponse {
-        run_id: current.id,
-        rule_version: current.rule,
-        roster_revision: current.roster_revision,
-        plans,
-    })
+    Ok((
+        BalanceResponse {
+            run_id: current.id,
+            rule_version: current.rule,
+            roster_revision: current.roster_revision,
+            plans,
+        },
+        accounts,
+    ))
 }

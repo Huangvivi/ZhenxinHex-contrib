@@ -8,7 +8,11 @@
 
 mod admin_v2;
 mod api;
+mod community;
 mod config;
+mod overlay;
+mod postgame;
+mod room_session;
 mod runtime;
 mod single_instance;
 mod state;
@@ -18,6 +22,7 @@ mod ui;
 mod updater;
 mod views;
 
+use community::{Community, RoomAction};
 use config::{
     asset_cache_stats, clear_asset_cache, load_config, load_roster_cache, save_config,
     AccentPreset, AppConfig, GithubMirrorPreset, ThemePreference, UiDensity, DEFAULT_DOCK_WIDTH,
@@ -114,6 +119,10 @@ struct ZhenxinApp {
     roster: RosterState,
     record: RecordViewState,
     room: RoomViewState,
+    community: Community,
+    overlays: overlay::OverlayManager,
+    report: Option<Box<MatchDetailResponse>>,
+    last_report: Option<(String, i64)>,
     icon_cache: HashMap<String, Arc<RenderImage>>,
     asset_catalog: GameAssetCatalog,
     expanded_player_id: Option<String>,
@@ -281,7 +290,15 @@ impl ZhenxinApp {
             },
             None => UpdateState::default(),
         };
-        let runtime = RuntimeHandle::start(cfg.clone());
+        let main_id = window.window_handle().window_id();
+        cx.on_window_closed(move |cx, id| {
+            if main_id == id {
+                // 浮窗可能仍存在，不能依赖关闭最后一个窗口触发退出。
+                cx.quit();
+            }
+        })
+        .detach();
+        let runtime = RuntimeHandle::start(cfg.clone(), cx);
         let app = Self {
             cfg,
             active_tab: NavTab::Record,
@@ -311,6 +328,10 @@ impl ZhenxinApp {
             roster: roster_state,
             record: RecordViewState::default(),
             room: RoomViewState::default(),
+            community: Community::default(),
+            overlays: overlay::OverlayManager::default(),
+            report: None,
+            last_report: None,
             icon_cache: HashMap::new(),
             asset_catalog: GameAssetCatalog::default(),
             expanded_player_id: None,
@@ -398,6 +419,19 @@ impl ZhenxinApp {
                     }
                 }
                 if changed {
+                    app.community.sync_board(&app.room, &app.roster);
+                }
+                if app.cfg.auto_balance
+                    && app.server.connected
+                    && app
+                        .community
+                        .should_compute(&app.room, &app.roster, Instant::now())
+                {
+                    app.compute_room_plans();
+                    changed = true;
+                }
+                changed |= app.tick_overlays(window, cx);
+                if changed {
                     cx.notify();
                 }
             });
@@ -410,6 +444,59 @@ impl ZhenxinApp {
 
     fn handle_event(&mut self, ev: AppEvent, window: &mut Window, cx: &mut Context<Self>) {
         match ev {
+            AppEvent::CommunityUpdated {
+                config_gen,
+                puuid,
+                update,
+            } => {
+                if config_gen == self.config_gen && self.community.me == puuid {
+                    self.community.update(update);
+                }
+            }
+            AppEvent::Postgame {
+                config_gen,
+                puuid,
+                detail,
+            } => {
+                if config_gen != self.config_gen || self.community.me != puuid {
+                    return;
+                }
+                let key = (
+                    detail.match_data.platform_id.clone(),
+                    detail.match_data.game_id,
+                );
+                if self.last_report.as_ref() == Some(&key) {
+                    return;
+                }
+                self.last_report = Some(key);
+                self.community.settled();
+                if self.cfg.show_postgame {
+                    for p in &detail.match_data.participants {
+                        if p.champion_id > 0 {
+                            self.request_missing_icon(format!("champ:{}", p.champion_id));
+                        }
+                    }
+                    self.report = Some(detail);
+                }
+            }
+            AppEvent::SeatsObserved {
+                config_gen,
+                req_id,
+                snapshot,
+            } => {
+                if config_gen != self.config_gen || req_id < self.room.resolve_req_id {
+                    return;
+                }
+                let now = Instant::now();
+                if self.community.observe(*snapshot, now) {
+                    self.room.reset_live();
+                }
+                if let Some(s) = self.community.snapshot.as_ref() {
+                    if self.room.observe_seats(s, now) {
+                        self.community.forget_plan();
+                    }
+                }
+            }
             AppEvent::LcuUpdated(status) => {
                 let prev_puuid = self.lcu.summoner.as_ref().map(|s| s.puuid.clone());
                 let next_puuid = status.summoner.as_ref().map(|s| s.puuid.clone());
@@ -417,6 +504,10 @@ impl ZhenxinApp {
                     || prev_puuid != next_puuid
                     || self.lcu.platform_id != status.platform_id;
                 if account_or_conn_changed {
+                    self.community = Community::default();
+                    self.community.me = next_puuid.clone().unwrap_or_default();
+                    self.report = None;
+                    self.last_report = None;
                     self.friends.clear();
                     self.friends_loading = false;
                     self.friends_error = None;
@@ -438,6 +529,13 @@ impl ZhenxinApp {
                         self.record.error = None;
                         self.record.error_expires_at = None;
                     }
+                }
+                self.community.phase(&status.phase);
+                if matches!(
+                    status.phase.as_str(),
+                    "GameStart" | "InProgress" | "Reconnect"
+                ) {
+                    self.report = None;
                 }
                 self.lcu = status;
                 if account_or_conn_changed {
@@ -715,7 +813,7 @@ impl ZhenxinApp {
                 }
                 self.room.resolve_req_id = req_id;
                 if !self.room.in_custom_lobby || puuids != self.room.live_puuids {
-                    self.room.clear_live_scores();
+                    self.room.refresh_seats();
                     self.room.live_error = None;
                 }
                 self.room.live_puuids = puuids;
@@ -751,9 +849,6 @@ impl ZhenxinApp {
                     {
                         let mut members = response.members;
                         members.sort_by(|a, b| a.puuid.cmp(&b.puuid));
-                        if self.room.mode == RoomMode::Live && self.room.live_members != members {
-                            self.room.invalidate_plans();
-                        }
                         self.room.live_members = members;
                         self.room.live_publication = publication;
                         self.room.live_error = None;
@@ -768,12 +863,8 @@ impl ZhenxinApp {
                     }
                     Ok(None) => self.clear_live_room(),
                     Err(err) => {
-                        if publication.is_none() {
-                            self.room.in_custom_lobby = false;
-                            self.room.live_puuids.clear();
-                        }
                         self.room.live_error = Some(err);
-                        self.room.clear_live_scores();
+                        self.room.refresh_seats();
                     }
                 }
                 self.update_tray_tooltip();
@@ -812,6 +903,7 @@ impl ZhenxinApp {
                         self.room.current_plan_idx =
                             resp.plans.iter().position(|p| p.recommended).unwrap_or(0);
                         self.room.plans = resp.plans;
+                        self.community.remember_plan(&self.room, &self.roster);
                         self.room.notice = Some(format!(
                             "服务端已生成 {} 套分队方案。",
                             self.room.plans.len()
@@ -984,6 +1076,7 @@ impl ZhenxinApp {
                 }
             }
             AppEvent::AssetCatalogLoaded(catalog) => {
+                self.overlays.set_champion_names(&catalog);
                 self.asset_catalog = catalog;
                 self.retry_missing_visible_icons();
             }
@@ -1466,12 +1559,15 @@ impl ZhenxinApp {
     }
 
     fn prune_room_constraints(&mut self) {
-        let valid_keys: std::collections::HashSet<String> = self
+        let mut valid_keys: std::collections::HashSet<String> = self
             .room
             .active_members(&self.roster.players)
             .into_iter()
             .map(|m| RoomViewState::member_key(&m))
             .collect();
+        if self.room.mode == RoomMode::Live {
+            valid_keys.extend(self.room.held_keys());
+        }
         self.room
             .constraints
             .locked_blue
@@ -1496,6 +1592,115 @@ impl ZhenxinApp {
                 self.room.pending_pair_member = None;
             }
         }
+    }
+
+    fn room_action(&mut self, action: RoomAction) {
+        if let RoomAction::Expand(id) = action {
+            self.community.expanded = (self.community.expanded.as_ref() != Some(&id)).then_some(id);
+        } else {
+            self.runtime.send(AppCommand::RoomAction(action));
+        }
+    }
+
+    fn publish_draft(&mut self) {
+        self.community.sync_board(&self.room, &self.roster);
+        if !self.community.can_publish || self.room.plans.get(self.room.current_plan_idx).is_none()
+        {
+            self.room.error = Some("当前试算已过期，请按实际阵容重新试算".into());
+            return;
+        }
+        if let (Some(room), Some(request)) =
+            (self.community.current(), self.room.draft_request.clone())
+        {
+            let spec = zhenxin_core::RoomBalance {
+                round: room.round,
+                revision: room.revision,
+                request,
+                index: Some(self.room.current_plan_idx),
+                waiting: false,
+            };
+            self.room_action(RoomAction::Publish(room.id.clone(), Box::new(spec)));
+        }
+    }
+
+    fn change_room_setting(&mut self, key: &str, enabled: bool) {
+        let mut cfg = self.cfg.clone();
+        match key {
+            "auto_publish_room" => cfg.auto_publish_room = enabled,
+            "auto_balance" => cfg.auto_balance = enabled,
+            "show_team_overlay" => cfg.show_team_overlay = enabled,
+            "show_postgame" => cfg.show_postgame = enabled,
+            "queue_notifications" => cfg.queue_notifications = enabled,
+            _ => return,
+        }
+        if let Err(error) = save_config(&cfg) {
+            self.settings_notice = Some(format!("保存房间偏好失败：{error}"));
+            return;
+        }
+        self.cfg = cfg;
+        if !self.cfg.show_postgame {
+            self.report = None;
+        }
+        self.runtime.send(AppCommand::RoomPreferences {
+            auto_publish: self.cfg.auto_publish_room,
+            auto_balance: self.cfg.auto_balance,
+        });
+    }
+
+    fn tick_overlays(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        use overlay::{OverlayAction, OverlayInput};
+        let offer = self
+            .cfg
+            .queue_notifications
+            .then(|| self.community.offer())
+            .flatten();
+        let in_game = !self.lcu.connected
+            || matches!(
+                self.lcu.phase.as_str(),
+                "ChampSelect" | "GameStart" | "InProgress" | "Reconnect"
+            );
+        let input = OverlayInput {
+            team: self.community.board.as_ref().filter(|_| {
+                self.cfg.show_team_overlay && self.lcu.phase == "Lobby" && self.room.in_custom_lobby
+            }),
+            report: self.report.as_deref(),
+            offer: offer.as_ref(),
+            me: &self.community.me,
+            icons: &self.icon_cache,
+            palette: theme::Palette::for_mode(
+                self.cfg.theme.resolve_dark(window.appearance()),
+                self.cfg.accent,
+            ),
+            is_admin: self.admin_auth.verified,
+            in_game,
+        };
+        let actions = self.overlays.tick(cx, input);
+        let changed = !actions.is_empty();
+        for action in actions {
+            match action {
+                OverlayAction::CloseReport => self.report = None,
+                OverlayAction::OpenDetail(platform, id) => {
+                    self.report = None;
+                    self.active_tab = NavTab::Record;
+                    self.close_match_detail();
+                    self.record.detail_anim_seq = self.record.detail_anim_seq.wrapping_add(1);
+                    self.trigger_match_detail_reload(platform, id);
+                    tray::restore_window_from_tray(window);
+                }
+                OverlayAction::Reply(room, offer_id, accept) => {
+                    if offer
+                        .as_ref()
+                        .is_some_and(|o| o.room_id == room && o.offer_id == offer_id)
+                    {
+                        self.room_action(RoomAction::Reply(
+                            room,
+                            zhenxin_core::RoomOfferReply { offer_id, accept },
+                        ));
+                    }
+                }
+            }
+        }
+        changed
     }
 
     fn refresh_published_roster(&mut self) {
@@ -1528,14 +1733,8 @@ impl ZhenxinApp {
     }
 
     fn clear_live_room(&mut self) {
-        self.room.in_custom_lobby = false;
-        self.room.live_puuids.clear();
-        self.room.clear_live_scores();
-        self.room.live_error = None;
-        self.room.resolving = false;
-        if self.room.mode == RoomMode::Live {
-            self.prune_room_constraints();
-        }
+        self.community.clear_lobby();
+        self.room.reset_live();
     }
 
     fn compute_room_plans(&mut self) {
@@ -1560,6 +1759,7 @@ impl ZhenxinApp {
         self.room.invalidate_plans();
         self.room.error = None;
         self.room.balancing = true;
+        self.room.draft_request = Some(request.clone());
         self.runtime.send(AppCommand::BalanceLobby {
             req_id: self.room.balance_req_id,
             live: self.room.mode == RoomMode::Live,
@@ -1743,6 +1943,15 @@ impl ZhenxinApp {
                     self.enrolling_puuids.clear();
                     self.enrollment_notice = None;
                     self.room = RoomViewState::default();
+                    self.community = Community::default();
+                    self.community.me = self
+                        .lcu
+                        .summoner
+                        .as_ref()
+                        .map(|m| m.puuid.clone())
+                        .unwrap_or_default();
+                    self.report = None;
+                    self.last_report = None;
                     self.user_picked_player = false;
                     self.expanded_player_id = None;
                     self.last_server_probe_seq = 0;
@@ -2440,6 +2649,7 @@ impl Render for ZhenxinApp {
         let e_d_rf = entity.clone();
         let e_d_fall = entity.clone();
         let e_d_af = entity.clone();
+        let e_d_action = entity.clone();
         let dock_panel = dock::render_dock(
             dock_width,
             self.dock_tab,
@@ -2456,7 +2666,14 @@ impl Render for ZhenxinApp {
             &self.search_keyword,
             palette,
             density,
+            &self.community,
             dock::DockCallbacks {
+                on_room_action: Rc::new(move |action, _w, cx| {
+                    e_d_action.update(cx, |this, cx| {
+                        this.room_action(action);
+                        cx.notify();
+                    })
+                }),
                 on_select_tab: Rc::new(move |tab, _w, cx| {
                     e_d_tab.update(cx, |this, cx| {
                         this.dock_tab = tab;
@@ -2476,6 +2693,7 @@ impl Render for ZhenxinApp {
                 }),
                 on_refresh_room: Rc::new(move |_w, cx| {
                     e_d_rr.update(cx, |this, cx| {
+                        this.room_action(RoomAction::Refresh);
                         this.request_resolve_live_lobby();
                         cx.notify();
                     });
@@ -2759,6 +2977,7 @@ impl Render for ZhenxinApp {
                 let e14 = entity.clone();
                 let e15 = entity.clone();
                 let e_register = entity.clone();
+                let e_publish = entity.clone();
                 room::render_room_view(
                     &self.room,
                     &self.roster,
@@ -2766,7 +2985,14 @@ impl Render for ZhenxinApp {
                     &self.enrolling_puuids,
                     palette,
                     density,
+                    &self.community,
                     room::RoomCallbacks {
+                        on_publish_plan: Rc::new(move |_w, cx| {
+                            e_publish.update(cx, |this, cx| {
+                                this.publish_draft();
+                                cx.notify();
+                            })
+                        }),
                         on_registration: Rc::new(move |cancel_id, _w, cx| {
                             e_register.update(cx, |this, cx| {
                                 this.toggle_registration(cancel_id);
@@ -2775,10 +3001,7 @@ impl Render for ZhenxinApp {
                         }),
                         on_switch_mode: Rc::new(move |mode, _w, cx| {
                             e1.update(cx, |this, cx| {
-                                this.room.mode = mode;
-                                this.room.invalidate_plans();
-                                this.room.error = None;
-                                this.room.pending_pair_member = None;
+                                this.room.switch_mode(mode);
                                 this.prune_room_constraints();
                                 if mode == RoomMode::Live {
                                     this.request_resolve_live_lobby();
@@ -2890,6 +3113,8 @@ impl Render for ZhenxinApp {
                                         .rem_euclid(len as i64)
                                         as usize;
                                     this.room.current_plan_idx = idx;
+                                    this.community.remember_plan(&this.room, &this.roster);
+                                    this.community.sync_board(&this.room, &this.roster);
                                     cx.notify();
                                 }
                             });
@@ -2904,6 +3129,8 @@ impl Render for ZhenxinApp {
                             e15.update(cx, |this, cx| {
                                 if idx < this.room.plans.len() {
                                     this.room.current_plan_idx = idx;
+                                    this.community.remember_plan(&this.room, &this.roster);
+                                    this.community.sync_board(&this.room, &this.roster);
                                     cx.notify();
                                 }
                             });
@@ -2928,6 +3155,7 @@ impl Render for ZhenxinApp {
                 let e15 = entity.clone();
                 let e16 = entity.clone();
                 let e17 = entity.clone();
+                let e_room_setting = entity.clone();
                 settings::render_settings_view(
                     &self.cfg,
                     is_dark,
@@ -2949,6 +3177,12 @@ impl Render for ZhenxinApp {
                     palette,
                     density,
                     settings::SettingsCallbacks {
+                        on_room_setting: Rc::new(move |key, enabled, _w, cx| {
+                            e_room_setting.update(cx, |this, cx| {
+                                this.change_room_setting(key, enabled);
+                                cx.notify();
+                            })
+                        }),
                         on_save_and_test: Rc::new(move |w, cx| {
                             e1.update(cx, |this, cx| {
                                 this.save_and_test_settings(w, cx);

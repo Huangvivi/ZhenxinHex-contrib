@@ -485,6 +485,12 @@ const REGISTRATION_EXPIRED: &str = "登记的开局有效期已结束，尚未�
 #[derive(Clone, Debug, Default)]
 pub struct RoomViewState {
     pub mode: RoomMode,
+    pub(crate) other_constraints: BalanceConstraints,
+    pub(crate) other_overrides: HashMap<String, i32>,
+    /// 最近一份试算的确切输入，切换候选时不用现时名单反推。
+    pub draft_request: Option<BalanceRequest>,
+    /// 留在观战组的原参赛者仍保留约束；短暂离房也有 30 秒宽限。
+    pub(crate) held: HashMap<String, (String, Option<std::time::Instant>)>,
     /// 实时 LCU 自定义房间内识别到的玩家列表。
     pub live_members: Vec<ResolvedLobbyMember>,
     /// 手动选人模式勾选的名单 `player.id` 列表。
@@ -515,6 +521,104 @@ pub struct RoomViewState {
 }
 
 impl RoomViewState {
+    pub fn switch_mode(&mut self, mode: RoomMode) {
+        if mode == self.mode {
+            return;
+        }
+        self.mode = mode;
+        std::mem::swap(&mut self.constraints, &mut self.other_constraints);
+        std::mem::swap(&mut self.score_overrides, &mut self.other_overrides);
+        self.invalidate_plans();
+        self.pending_pair_member = None;
+        self.error = None;
+    }
+
+    pub fn reset_live(&mut self) {
+        self.held.clear();
+        if self.mode == RoomMode::Live {
+            self.constraints = BalanceConstraints::default();
+            self.score_overrides.clear();
+            self.pending_pair_member = None;
+            self.invalidate_plans();
+        } else {
+            self.other_constraints = BalanceConstraints::default();
+            self.other_overrides.clear();
+        }
+        self.in_custom_lobby = false;
+        self.live_puuids.clear();
+        self.clear_live_scores();
+        self.live_error = None;
+        self.resolving = false;
+    }
+
+    pub fn observe_seats(
+        &mut self,
+        snapshot: &zhenxin_lcu::RoomSnapshot,
+        now: std::time::Instant,
+    ) -> bool {
+        let seated = |account: &str| snapshot.members.iter().any(|m| m.puuid == account);
+        for m in &self.live_members {
+            self.held
+                .entry(m.puuid.clone())
+                .or_insert((Self::member_key(m), None));
+        }
+        let mut changed = false;
+        self.held.retain(|id, (_, left)| {
+            if seated(id) {
+                *left = None;
+                return true;
+            }
+            if snapshot.members.len() < 10 {
+                if snapshot.spectators.iter().any(|m| m.puuid == *id) {
+                    *left = None;
+                    return true;
+                }
+                if now
+                    .saturating_duration_since(*left.get_or_insert(now))
+                    .as_secs()
+                    < 30
+                {
+                    return true;
+                }
+            }
+            changed = true;
+            false
+        });
+        if self.mode == RoomMode::Live
+            && (changed
+                || self.draft_request.as_ref().is_some_and(|req| {
+                    snapshot
+                        .members
+                        .iter()
+                        .any(|m| !req.members.iter().any(|d| d.puuid == m.puuid))
+                }))
+        {
+            self.invalidate_plans();
+        }
+        changed
+    }
+
+    pub fn held_keys(&self) -> impl Iterator<Item = String> + '_ {
+        self.held
+            .iter()
+            .filter(|(id, _)| !self.live_puuids.contains(id))
+            .map(|(_, (key, _))| key.clone())
+    }
+
+    pub fn draft_matches(&self, roster: &RosterState) -> bool {
+        self.draft_request.as_ref().is_some_and(|request| {
+            self.live_publication.is_some()
+                && self.live_publication == roster.publication()
+                && request.run_id == roster.run_id
+                && request.roster_revision == roster.roster_revision
+                && request.members.len() == self.live_puuids.len()
+                && request
+                    .members
+                    .iter()
+                    .all(|m| self.live_puuids.contains(&m.puuid))
+        })
+    }
+
     /// 返回当前生效的分组成员池。
     pub fn active_members(&self, roster: &[PlayerProfile]) -> Vec<ResolvedLobbyMember> {
         match self.mode {
@@ -593,6 +697,7 @@ impl RoomViewState {
     }
 
     pub fn invalidate_plans(&mut self) {
+        self.draft_request = None;
         self.balance_req_id = self.balance_req_id.wrapping_add(1);
         self.balancing = false;
         self.plans.clear();
@@ -608,6 +713,14 @@ impl RoomViewState {
         self.live_members.clear();
         self.live_publication = None;
         if self.mode == RoomMode::Live {
+            self.invalidate_plans();
+        }
+    }
+
+    pub fn refresh_seats(&mut self) {
+        self.live_members.clear();
+        self.live_publication = None;
+        if self.mode == RoomMode::Live && self.balancing {
             self.invalidate_plans();
         }
     }
@@ -838,6 +951,21 @@ impl RoomViewState {
 #[derive(Clone, Debug)]
 pub enum AppEvent {
     LcuUpdated(LcuStatus),
+    CommunityUpdated {
+        config_gen: u64,
+        puuid: String,
+        update: crate::community::RoomUpdate,
+    },
+    Postgame {
+        config_gen: u64,
+        puuid: String,
+        detail: Box<MatchDetailResponse>,
+    },
+    SeatsObserved {
+        config_gen: u64,
+        req_id: u64,
+        snapshot: Box<zhenxin_lcu::RoomSnapshot>,
+    },
     ServerStatusUpdated {
         config_gen: u64,
         probe_seq: u64,
@@ -959,6 +1087,11 @@ pub enum AppEvent {
 /// UI 线程向后台 Tokio 线程发送的命令。
 #[derive(Clone, Debug)]
 pub enum AppCommand {
+    RoomAction(crate::community::RoomAction),
+    RoomPreferences {
+        auto_publish: bool,
+        auto_balance: bool,
+    },
     ReloadConfig {
         config_gen: u64,
         server_url: String,

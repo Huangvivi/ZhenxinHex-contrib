@@ -29,9 +29,13 @@ semver = "1"
 url = "2"
 urlencoding.workspace = true
 
+[dev-dependencies]
+axum.workspace = true
+zhenxin-server = { path = "../zhenxin-server" }
+
 [target.'cfg(windows)'.dependencies]
 raw-window-handle = "0.6"
-winapi = { version = "0.3.9", features = ["winuser", "windef", "synchapi", "handleapi", "errhandlingapi", "winerror", "winbase", "winnt", "minwindef", "winreg", "processenv"] }
+winapi = { version = "0.3.9", features = ["winuser", "windef", "synchapi", "handleapi", "errhandlingapi", "winerror", "winbase", "winnt", "minwindef", "winreg", "processenv", "commctrl", "shellscalingapi", "processthreadsapi"] }
 
 [target.'cfg(windows)'.build-dependencies]
 winresource.workspace = true

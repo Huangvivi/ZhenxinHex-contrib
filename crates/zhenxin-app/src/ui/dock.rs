@@ -2,6 +2,7 @@
 //!
 //! 提供实时自定义房间识别与 LOL 好友一键添加两个页签。
 
+use crate::community::{Community, RoomAction};
 use crate::state::{DockTab, FriendSnapshot, RoomViewState};
 use crate::theme::{DensityMetrics, Palette};
 use crate::ui::badge_pill_sized;
@@ -14,13 +15,18 @@ use gpui::{
 };
 use std::collections::HashSet;
 use std::rc::Rc;
-use zhenxin_core::{PlayerProfile, ResolvedLobbyMember};
+use zhenxin_core::{
+    LobbyMemberQuery, PlayerProfile, ResolvedLobbyMember, RoomInfo, RoomOfferReply, RoomPhase,
+    RoomQueueEntry, RoomRest,
+};
 
 pub type DockTabCb = Rc<dyn Fn(DockTab, &mut Window, &mut App)>;
 pub type DockFriendCb = Rc<dyn Fn(FriendSnapshot, &mut Window, &mut App)>;
+pub type RoomActionCb = Rc<dyn Fn(RoomAction, &mut Window, &mut App)>;
 
 /// 右侧抽屉交互回调集合。
 pub struct DockCallbacks {
+    pub on_room_action: RoomActionCb,
     pub on_select_tab: DockTabCb,
     pub on_refresh_room: ActionCb,
     pub on_go_room: ActionCb,
@@ -47,9 +53,18 @@ pub fn render_dock(
     search_keyword: &str,
     palette: Palette,
     density: DensityMetrics,
+    community: &Community,
     cb: DockCallbacks,
 ) -> Div {
     let tabs = [DockTab::Room, DockTab::Friends];
+    let has_offer = !community.unsupported
+        && !community.me.is_empty()
+        && community.directory.rooms.iter().any(|r| {
+            r.online
+                && r.queue.iter().any(|q| {
+                    q.member.puuid == community.me && can_reply(q, community.server_now_ms())
+                })
+        });
     let header = div()
         .px_2()
         .pt(px(if density.is_compact { 5.0 } else { 7.0 }))
@@ -60,7 +75,8 @@ pub fn render_dock(
         .border_color(palette.border)
         .children(tabs.into_iter().map(|tab| {
             let is_active = tab == active_tab;
-            let show_dot = tab == DockTab::Room && !resolved_room_members(room).is_empty();
+            let show_dot =
+                tab == DockTab::Room && (has_offer || !resolved_room_members(room).is_empty());
             let on_tab = cb.on_select_tab.clone();
             div()
                 .id(("dock-tab", tab as usize))
@@ -98,15 +114,28 @@ pub fn render_dock(
                             .w(px(6.0))
                             .h(px(6.0))
                             .rounded(px(3.0))
-                            .bg(palette.green),
+                            .bg(if has_offer {
+                                palette.amber
+                            } else {
+                                palette.green
+                            }),
                     )
                 })
         }));
 
     let body: Div = match active_tab {
-        DockTab::Room => {
-            render_room_pane(room, palette, density, cb.on_refresh_room, cb.on_go_room)
-        }
+        DockTab::Room => div()
+            .flex()
+            .flex_col()
+            .gap(px(density.gap))
+            .child(render_room_pane(
+                room,
+                palette,
+                density,
+                cb.on_refresh_room,
+                cb.on_go_room,
+            ))
+            .child(directory(community, palette, density, &cb.on_room_action)),
         DockTab::Friends => render_friends_pane(
             roster_players,
             friends,
@@ -188,6 +217,7 @@ fn render_room_pane(
 
     let header = div()
         .flex()
+        .flex_wrap()
         .items_center()
         .justify_between()
         .gap_2()
@@ -312,6 +342,385 @@ fn render_room_pane(
             density,
             move |w, cx| on_go_room(w, cx),
         ))
+}
+
+fn account(m: &LobbyMemberQuery) -> String {
+    if m.game_name.is_empty() {
+        "未命名玩家".into()
+    } else if m.tag_line.is_empty() {
+        m.game_name.clone()
+    } else {
+        format!("{}#{}", m.game_name, m.tag_line)
+    }
+}
+
+fn ordered_rooms<'a>(rooms: &'a [RoomInfo], current: Option<&str>) -> Vec<&'a RoomInfo> {
+    let mut rooms: Vec<_> = rooms.iter().collect();
+    rooms.sort_by_key(|r| Some(r.id.as_str()) != current);
+    rooms
+}
+
+fn can_reply(entry: &RoomQueueEntry, now: i64) -> bool {
+    entry.offer_id.is_some() && !entry.accepted && entry.expires_at > now
+}
+
+fn queue_status(entry: &RoomQueueEntry, now: i64) -> String {
+    if entry.offer_id.is_none() {
+        return "等待中".into();
+    }
+    let ms = entry.expires_at.saturating_sub(now);
+    if ms <= 0 {
+        return "已超时".into();
+    }
+    let label = if entry.accepted {
+        "已确认，请入座"
+    } else {
+        "待确认"
+    };
+    format!("{label} · {} 秒", 1 + (ms - 1) / 1000)
+}
+
+fn seated(room: &RoomInfo, me: &str) -> bool {
+    !me.is_empty() && room.snapshot.members.iter().any(|m| m.puuid == me)
+}
+
+fn has_open_slot(room: &RoomInfo) -> bool {
+    let reserved = room.queue.iter().filter(|q| q.offer_id.is_some()).count();
+    room.online
+        && room.snapshot.phase == RoomPhase::Lobby
+        && room.snapshot.members.len() + room.held.len() + reserved < 10
+        && room.queue.iter().any(|q| q.offer_id.is_none())
+}
+
+fn line() -> Div {
+    div().flex().items_center().flex_wrap().gap_1()
+}
+
+#[derive(Clone, Copy)]
+struct DirectoryUi<'a> {
+    palette: Palette,
+    density: DensityMetrics,
+    action: &'a RoomActionCb,
+    now: i64,
+    queued: bool,
+}
+
+impl DirectoryUi<'_> {
+    fn button(
+        self,
+        id: String,
+        label: &'static str,
+        action: impl Fn() -> RoomAction + 'static,
+    ) -> impl IntoElement {
+        let cb = self.action.clone();
+        div()
+            .id(id)
+            .px_2()
+            .py_1()
+            .rounded(px(self.density.radius))
+            .bg(self.palette.bg_elevated)
+            .text_color(self.palette.accent)
+            .cursor_pointer()
+            .hover(move |s| s.bg(self.palette.bg_hover))
+            .on_click(move |_, w, cx| cb(action(), w, cx))
+            .child(label)
+    }
+
+    fn room(self, room: &RoomInfo, c: &Community) -> Div {
+        let p = self.palette;
+        let id = &room.id;
+        let snap = &room.snapshot;
+        let current = c.current_id.as_ref() == Some(id);
+        let host = current && c.is_host;
+        let playing = seated(room, &c.me);
+        let holding = room.held.contains(&c.me);
+        let expanded = c.expanded.as_ref() == Some(id);
+        let phase = match snap.phase {
+            RoomPhase::Lobby => "大厅",
+            RoomPhase::Selecting => "选人中",
+            RoomPhase::InGame => "对局中",
+            RoomPhase::Returning => "结算中",
+        };
+        let mine = room
+            .queue
+            .iter()
+            .enumerate()
+            .find(|(_, q)| !c.me.is_empty() && q.member.puuid == c.me);
+        let mut actions = line();
+        if let Some((index, q)) = mine {
+            actions = actions.child(div().text_color(p.accent).child(format!(
+                "我排第 {} · {}",
+                index + 1,
+                queue_status(q, self.now)
+            )));
+        }
+        if room.online && !c.me.is_empty() {
+            if let Some((_, q)) = mine {
+                if let Some(offer) = q.offer_id.as_ref().filter(|_| can_reply(q, self.now)) {
+                    for (accept, label) in [(true, "确认补位"), (false, "拒绝")] {
+                        let target = id.clone();
+                        let offer_id = offer.clone();
+                        actions = actions.child(self.button(
+                            format!("reply-{accept}-{id}"),
+                            label,
+                            move || {
+                                RoomAction::Reply(
+                                    target.clone(),
+                                    RoomOfferReply {
+                                        offer_id: offer_id.clone(),
+                                        accept,
+                                    },
+                                )
+                            },
+                        ));
+                    }
+                }
+                let target = id.clone();
+                actions =
+                    actions.child(self.button(format!("leave-{id}"), "退出候补", move || {
+                        RoomAction::Leave(target.clone())
+                    }));
+            } else if !playing && !holding && !host && !self.queued {
+                let target = id.clone();
+                actions =
+                    actions.child(self.button(format!("join-{id}"), "加入候补", move || {
+                        RoomAction::Join(target.clone())
+                    }));
+            }
+            if playing || holding {
+                actions = actions.child(self.rest(room, &c.me, true));
+            }
+            if host && has_open_slot(room) {
+                let target = id.clone();
+                actions =
+                    actions.child(self.button(format!("call-{id}"), "按序补齐", move || {
+                        RoomAction::Call(target.clone())
+                    }));
+            }
+        }
+        if host {
+            let target = id.clone();
+            actions =
+                actions.child(self.button(format!("close-{id}"), "关闭发布", move || {
+                    RoomAction::Close(target.clone())
+                }));
+        }
+        let target = id.clone();
+        let mut panel = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .p_2()
+            .rounded(px(self.density.radius))
+            .border_1()
+            .border_color(if current { p.accent } else { p.border })
+            .bg(p.bg_card)
+            .child(
+                div()
+                    .text_color(p.text_primary)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .truncate()
+                    .child(if snap.name.trim().is_empty() {
+                        format!("{} 的房间", account(&room.host))
+                    } else {
+                        snap.name.clone()
+                    }),
+            )
+            .child(
+                line()
+                    .when(current, |el| {
+                        el.child(badge_pill_sized(
+                            if host { "我的房间" } else { "我在这里" },
+                            p.accent_soft,
+                            p.accent,
+                            self.density.fs_xs,
+                        ))
+                    })
+                    .child(phase)
+                    .when(!room.online, |el| {
+                        el.child(div().text_color(p.amber).child("房主离线"))
+                    })
+                    .child(format!("{}/10", snap.members.len()))
+                    .child(format!("观战 {}", snap.spectators.len()))
+                    .when(!room.held.is_empty(), |el| {
+                        el.child(format!("保留 {}", room.held.len()))
+                    })
+                    .child(format!("排队 {}", room.queue.len())),
+            )
+            .child(
+                line()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(format!("房主 {}", account(&room.host))),
+                    )
+                    .child(self.button(
+                        format!("expand-{id}"),
+                        if expanded { "收起" } else { "详情" },
+                        move || RoomAction::Expand(target.clone()),
+                    )),
+            )
+            .child(actions);
+        if expanded {
+            for (label, people, player) in [
+                ("参赛", &snap.members, true),
+                ("观战", &snap.spectators, false),
+            ] {
+                panel = panel.child(
+                    div()
+                        .pt_1()
+                        .text_color(p.text_muted)
+                        .child(format!("{label} · {}", people.len())),
+                );
+                for member in people {
+                    let me = !c.me.is_empty() && member.puuid == c.me;
+                    let held = room.held.contains(&member.puuid);
+                    panel = panel.child(
+                        line()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_color(if me { p.accent } else { p.text_primary })
+                                    .child(account(member)),
+                            )
+                            .when(player && room.resting.contains(&member.puuid), |el| {
+                                el.child(div().text_color(p.amber).child("下局休息"))
+                            })
+                            .when(held, |el| {
+                                el.child(div().text_color(p.amber).child("保留席位"))
+                            })
+                            .when(
+                                (player || held)
+                                    && host
+                                    && room.online
+                                    && !me
+                                    && !member.puuid.is_empty(),
+                                |el| el.child(self.rest(room, &member.puuid, false)),
+                            ),
+                    );
+                }
+            }
+            panel = panel
+                .child(
+                    div()
+                        .pt_1()
+                        .text_color(p.text_muted)
+                        .child(format!("候补顺序 · {}", room.queue.len())),
+                )
+                .children(room.queue.iter().enumerate().map(|(i, q)| {
+                    line()
+                        .child(div().flex_1().min_w_0().truncate().child(format!(
+                            "{}. {}",
+                            i + 1,
+                            account(&q.member)
+                        )))
+                        .child(queue_status(q, self.now))
+                }));
+        }
+        panel
+    }
+
+    fn rest(self, room: &RoomInfo, puuid: &str, me: bool) -> impl IntoElement {
+        let resting = !room.resting.iter().any(|s| s == puuid);
+        let label = if room.held.iter().any(|id| id == puuid) {
+            "释放席位"
+        } else {
+            match (resting, me) {
+                (false, _) => "取消休息",
+                (true, true) => "下局休息",
+                (true, false) => "指定休息",
+            }
+        };
+        let id = room.id.clone();
+        let round = room.round;
+        let puuid = puuid.to_owned();
+        self.button(format!("rest-{id}-{puuid}"), label, move || {
+            RoomAction::Rest(
+                id.clone(),
+                RoomRest {
+                    puuid: puuid.clone(),
+                    resting,
+                    round,
+                },
+            )
+        })
+    }
+}
+
+// 仅在可见的补位倒计时期间重绘，不额外请求服务端。
+#[derive(IntoElement)]
+struct QueueTick;
+
+impl gpui::RenderOnce for QueueTick {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        window.use_state(cx, |_, cx| {
+            cx.spawn(async move |this, cx| loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(1))
+                    .await;
+                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    break;
+                }
+            })
+        });
+        div().h(px(0.0))
+    }
+}
+
+fn directory(c: &Community, p: Palette, d: DensityMetrics, action: &RoomActionCb) -> Div {
+    let ui = DirectoryUi {
+        palette: p,
+        density: d,
+        action,
+        now: c.server_now_ms(),
+        queued: !c.me.is_empty()
+            && c.directory
+                .rooms
+                .iter()
+                .any(|r| r.queue.iter().any(|q| q.member.puuid == c.me)),
+    };
+    let mut body = div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .text_size(px(d.fs_xs))
+        .text_color(p.text_secondary)
+        .child(
+            line()
+                .justify_between()
+                .child(
+                    div()
+                        .text_size(px(d.fs_sm))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("同服房间"),
+                )
+                .child(ui.button("directory-refresh".into(), "刷新列表", || {
+                    RoomAction::Refresh
+                })),
+        );
+    if c.unsupported {
+        return body.child("当前服务器不支持同服房间");
+    }
+    if let Some(error) = &c.error {
+        body = body.child(div().text_color(p.amber).child(error.clone()));
+    } else if c.directory.rooms.is_empty() {
+        body = body.child("暂无已发布房间");
+    }
+    let rooms = ordered_rooms(&c.directory.rooms, c.current_id.as_deref());
+    let ticking = rooms.iter().any(|r| {
+        r.queue.iter().any(|q| {
+            q.offer_id.is_some()
+                && q.expires_at > ui.now
+                && (c.expanded.as_ref() == Some(&r.id)
+                    || (!c.me.is_empty() && q.member.puuid == c.me))
+        })
+    });
+    body.when(ticking, |el| el.child(QueueTick))
+        .children(rooms.into_iter().map(|r| ui.room(r, c)))
 }
 
 const FRIENDS_INITIAL_LIMIT: usize = 60;
@@ -547,6 +956,77 @@ fn render_friends_pane(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn current_room_first_and_other_rooms_keep_server_order() {
+        let rooms = ["a", "b", "c"].map(|id| RoomInfo {
+            id: id.into(),
+            ..Default::default()
+        });
+        let ids = |current: Option<&str>| {
+            ordered_rooms(&rooms, current)
+                .into_iter()
+                .map(|r| r.id.as_str())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(Some("b")), ["b", "a", "c"]);
+        assert_eq!(ids(None), ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn only_actual_participants_are_seated() {
+        let mut room = RoomInfo::default();
+        room.snapshot.members.push(LobbyMemberQuery {
+            puuid: "p".into(),
+            ..Default::default()
+        });
+        room.snapshot.spectators.push(LobbyMemberQuery {
+            puuid: "s".into(),
+            ..Default::default()
+        });
+        assert!(seated(&room, "p"));
+        assert!(!seated(&room, "s"));
+        assert!(!seated(&room, ""));
+    }
+
+    #[test]
+    fn only_open_lobby_seats_can_be_offered() {
+        let mut room = RoomInfo {
+            online: true,
+            ..Default::default()
+        };
+        room.snapshot.members.resize(9, LobbyMemberQuery::default());
+        room.queue.push(RoomQueueEntry::default());
+        assert!(has_open_slot(&room));
+        room.snapshot.phase = RoomPhase::InGame;
+        assert!(!has_open_slot(&room));
+        room.snapshot.phase = RoomPhase::Lobby;
+        room.queue.push(RoomQueueEntry {
+            offer_id: Some("o".into()),
+            ..Default::default()
+        });
+        assert!(!has_open_slot(&room));
+        room.queue.pop();
+        room.snapshot.members.push(LobbyMemberQuery::default());
+        room.resting.push("p".into());
+        assert!(!has_open_slot(&room));
+    }
+
+    #[test]
+    fn offer_deadline_uses_server_clock_and_rounds_up() {
+        let mut entry = RoomQueueEntry::default();
+        assert_eq!(queue_status(&entry, 0), "等待中");
+        assert!(!can_reply(&entry, 0));
+        entry.offer_id = Some("o".into());
+        entry.expires_at = 2001;
+        assert_eq!(queue_status(&entry, 1000), "待确认 · 2 秒");
+        assert!(can_reply(&entry, 2000));
+        assert_eq!(queue_status(&entry, 2001), "已超时");
+        assert!(!can_reply(&entry, 2001));
+        entry.accepted = true;
+        assert_eq!(queue_status(&entry, 2000), "已确认，请入座 · 1 秒");
+        assert!(!can_reply(&entry, 2000));
+    }
     use crate::state::RosterPublication;
 
     #[test]

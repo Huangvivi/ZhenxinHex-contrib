@@ -34,7 +34,7 @@ use zhenxin_lcu::{normalize_augment_mode, AugmentRarity, GameAssetCatalog};
 
 pub type ParticipantAddCb = Rc<dyn Fn(ParticipantAddTarget, &mut Window, &mut App)>;
 
-pub(super) fn status_badge(status: RatingStatus, palette: Palette, fs: f32) -> Div {
+pub(crate) fn status_badge(status: RatingStatus, palette: Palette, fs: f32) -> Div {
     let (label, bg, fg) = match status {
         RatingStatus::Rated => ("已计分", palette.green_soft, palette.green),
         RatingStatus::Review => ("待审核", palette.amber_soft, palette.amber),
@@ -43,7 +43,7 @@ pub(super) fn status_badge(status: RatingStatus, palette: Palette, fs: f32) -> D
     badge_pill_sized(label, bg, fg, fs)
 }
 
-fn quality_label(quality: ContributionQuality) -> &'static str {
+pub(crate) fn quality_label(quality: ContributionQuality) -> &'static str {
     match quality {
         ContributionQuality::Full => "悬停贡献或涨跌查看明细",
         ContributionQuality::WithoutTurrets => "塔伤数据不全，双方均不计推塔项",
@@ -152,14 +152,14 @@ fn contribution_tip(c: Option<&Contribution>, quality: ContributionQuality) -> S
 }
 
 #[derive(Default)]
-struct AbilityDisplay<'a> {
-    delta: Option<i32>,
-    before: Option<i32>,
-    after: Option<i32>,
-    event: Option<&'a SkillEvent>,
+pub(crate) struct AbilityDisplay<'a> {
+    pub(crate) delta: Option<i32>,
+    pub(crate) before: Option<i32>,
+    pub(crate) after: Option<i32>,
+    pub(crate) event: Option<&'a SkillEvent>,
 }
 
-fn visible_ability(
+pub(crate) fn visible_ability(
     seat: Option<&ParticipantRatingDelta>,
     status: RatingStatus,
     is_admin: bool,
@@ -177,7 +177,7 @@ fn visible_ability(
     }
 }
 
-fn visible_contribution(
+pub(crate) fn visible_contribution(
     seat: Option<&ParticipantRatingDelta>,
     status: RatingStatus,
     quality: ContributionQuality,
@@ -191,13 +191,13 @@ fn visible_contribution(
     .flatten()
 }
 
-fn medal(contribution: Option<&Contribution>) -> Option<&str> {
+pub(crate) fn medal(contribution: Option<&Contribution>) -> Option<&str> {
     contribution
         .and_then(|c| c.badge.as_deref())
         .filter(|badge| matches!(*badge, "MVP" | "SVP"))
 }
 
-fn slot_ratings(detail: &MatchDetailResponse) -> HashMap<i32, &ParticipantRatingDelta> {
+pub(crate) fn slot_ratings(detail: &MatchDetailResponse) -> HashMap<i32, &ParticipantRatingDelta> {
     // 槽位缺失或重复时不猜测身份，也不把另一个槽位的结算挂到当前行。
     let mut slots = HashMap::new();
     let mut duplicates = HashSet::new();
@@ -275,14 +275,14 @@ fn delta_tip(
     )
 }
 
-fn team_win(team: &[&IngestParticipant]) -> Option<bool> {
+pub(crate) fn team_win(team: &[&IngestParticipant]) -> Option<bool> {
     let first = team.first()?;
     team.iter()
         .all(|p| p.capture.win.available() && p.win == first.win)
         .then_some(first.win)
 }
 
-pub(super) fn captured_stat(quality: FieldQuality, value: i32) -> Option<i32> {
+pub(crate) fn captured_stat(quality: FieldQuality, value: i32) -> Option<i32> {
     (quality.available() && value >= 0).then_some(value)
 }
 
@@ -324,7 +324,7 @@ impl TeamTotals {
     }
 }
 
-pub(super) fn kda_text(p: &IngestParticipant) -> (String, String) {
+pub(crate) fn kda_text(p: &IngestParticipant) -> (String, String) {
     let c = &p.capture;
     let parts = [
         (c.kills, p.kills),
@@ -1901,7 +1901,7 @@ fn info_banner(msg: &str, palette: Palette, density: DensityMetrics) -> Div {
         .child(msg.to_string())
 }
 
-fn mode_label(game_mode: &str, queue_id: i32, map_id: i32) -> &'static str {
+pub(crate) fn mode_label(game_mode: &str, queue_id: i32, map_id: i32) -> &'static str {
     match (game_mode, queue_id, map_id) {
         ("ARAM", _, _) | (_, 450, _) => "极地大乱斗",
         ("CHERRY", _, _) | (_, 1700, _) => "斗魂竞技场",
@@ -2001,6 +2001,31 @@ mod tests {
         assert_eq!(kda_text(&player), ("—/0/0".into(), "—".into()));
         assert_eq!(captured_stat(FieldQuality::LegacyReported, -1), None);
         assert_eq!(captured_stat(FieldQuality::Verified, 0), Some(0));
+    }
+
+    #[test]
+    fn postgame_does_not_invent_missing_kda_or_delta() {
+        let mut p = IngestParticipant::default();
+        p.capture.kills = FieldQuality::Missing;
+        p.capture.deaths = FieldQuality::Conflict;
+        p.capture.assists = FieldQuality::Missing;
+        assert_eq!(kda_text(&p), ("—".into(), "—".into()));
+        let seat = ParticipantRatingDelta {
+            is_roster_member: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            visible_ability(Some(&seat), RatingStatus::Rated, false).delta,
+            None
+        );
+        assert_eq!(
+            medal(visible_contribution(
+                Some(&seat),
+                RatingStatus::Rated,
+                ContributionQuality::Full
+            )),
+            None
+        );
     }
 
     #[test]

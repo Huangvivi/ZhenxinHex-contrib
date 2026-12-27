@@ -11,6 +11,7 @@ pub mod legacy_v1;
 pub mod lobby;
 pub mod publication;
 pub mod rating_jobs;
+mod rooms;
 pub mod routes;
 pub mod scoring;
 pub mod service;

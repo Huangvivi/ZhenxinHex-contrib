@@ -9,6 +9,10 @@ use serde::Deserialize;
 use serde_json::Value;
 use std::collections::HashSet;
 
+mod room;
+
+pub use room::{get_room_snapshot, RoomSnapshot};
+
 /// 只接受 LCU 明示的自定义房间标记，队列、人数和昵称均不是证据。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CustomLobbySource {
@@ -77,6 +81,17 @@ struct Member {
     bot_difficulty: Option<String>,
     is_spectator: bool,
     is_observer: bool,
+    #[serde(deserialize_with = "de_explicit_true")]
+    is_leader: bool,
+    #[serde(deserialize_with = "de_explicit_true")]
+    is_host: bool,
+    team_id: Value,
+    #[serde(skip)]
+    team_conflict: bool,
+}
+
+fn de_explicit_true<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+    Ok(Value::deserialize(d)?.as_bool() == Some(true))
 }
 
 impl Member {
@@ -85,6 +100,25 @@ impl Member {
             .as_u64()
             .or_else(|| self.summoner_id.as_str()?.parse().ok())
             .unwrap_or(0)
+    }
+
+    fn team_id(&self) -> Option<u64> {
+        self.team_id
+            .as_u64()
+            .or_else(|| self.team_id.as_str()?.parse().ok())
+            .filter(|team| matches!(team, 100 | 200))
+    }
+
+    fn normalize(&mut self) {
+        self.is_spectator |= self.is_observer;
+        self.is_bot |= self.bot_champion_id.is_some_and(|id| id > 0);
+        self.is_bot |= self
+            .bot_difficulty
+            .as_deref()
+            .is_some_and(|d| !d.is_empty() && !d.eq_ignore_ascii_case("none"));
+        if !valid_id(&self.puuid) {
+            self.puuid.clear();
+        }
     }
 
     fn same(&self, other: &Member) -> bool {
@@ -100,6 +134,14 @@ impl Member {
         }
         self.is_bot |= m.is_bot;
         self.is_spectator |= m.is_spectator;
+        self.is_leader |= m.is_leader;
+        self.is_host |= m.is_host;
+        self.team_conflict |= m.team_conflict;
+        match (self.team_id(), m.team_id()) {
+            (Some(a), Some(b)) if a != b => self.team_conflict = true,
+            (None, Some(_)) => self.team_id = m.team_id,
+            _ => {}
+        }
         if self.puuid.is_empty() {
             self.puuid = m.puuid;
         }
@@ -135,6 +177,31 @@ impl Member {
     }
 }
 
+fn merge_member<S>(
+    members: &mut Vec<(Member, Option<S>)>,
+    mut m: Member,
+    mut seat: Option<S>,
+) -> Option<()> {
+    // 一条记录可能连接两个别名，必须合并所有匹配项再决定席位和角色。
+    let mut i = 0;
+    while i < members.len() {
+        if !m.same(&members[i].0) {
+            i += 1;
+            continue;
+        }
+        let (mut old, old_seat) = members.remove(i);
+        if seat.is_some() && old_seat.is_some() {
+            return None;
+        }
+        old.merge(m)?;
+        m = old;
+        seat = seat.or(old_seat);
+        i = 0;
+    }
+    members.push((m, seat));
+    Some(())
+}
+
 fn roster(lobby: Lobby) -> Option<(CustomLobbySource, Vec<Member>)> {
     let source = lobby.source()?;
     let cfg = lobby.game_config;
@@ -155,37 +222,11 @@ fn roster(lobby: Lobby) -> Option<(CustomLobbySource, Vec<Member>)> {
         }))
         .enumerate()
     {
-        m.is_spectator |= m.is_observer;
-        m.is_bot |= m.bot_champion_id.is_some_and(|id| id > 0);
-        m.is_bot |= m
-            .bot_difficulty
-            .as_deref()
-            .is_some_and(|d| !d.is_empty() && !d.eq_ignore_ascii_case("none"));
-        if !valid_id(&m.puuid) {
-            m.puuid.clear();
-        }
+        m.normalize();
         if m.puuid.is_empty() && m.id() == 0 {
             continue;
         }
-        // 任一成员可能同时连接 PUUID 与 summonerId；合并所有匹配项，
-        // 不因补充记录靠前或先命中某一项而漏掉标记或冲突。
-        let mut seat = seated.then_some(index);
-        let mut i = 0;
-        while i < members.len() {
-            if !m.same(&members[i].0) {
-                i += 1;
-                continue;
-            }
-            let (mut old, old_seat) = members.remove(i);
-            if seat.is_some() && old_seat.is_some() {
-                return None;
-            }
-            old.merge(m)?;
-            m = old;
-            seat = seat.or(old_seat);
-            i = 0;
-        }
-        members.push((m, seat));
+        merge_member(&mut members, m, seated.then_some(index))?;
     }
     members.retain(|(m, seat)| seat.is_some() && !m.is_bot && !m.is_spectator);
     members.sort_by_key(|(_, seat)| *seat);

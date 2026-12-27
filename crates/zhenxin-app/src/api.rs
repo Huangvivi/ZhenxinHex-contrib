@@ -19,6 +19,7 @@ use zhenxin_core::{
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ApiError {
     pub status: Option<u16>,
+    pub code: Option<String>,
     pub message: String,
     pub retryable: bool,
 }
@@ -27,6 +28,7 @@ impl ApiError {
     pub fn other(message: impl Into<String>) -> Self {
         Self {
             status: None,
+            code: None,
             message: message.into(),
             retryable: false,
         }
@@ -35,6 +37,7 @@ impl ApiError {
     pub fn retryable_network(message: impl Into<String>) -> Self {
         Self {
             status: None,
+            code: None,
             message: message.into(),
             retryable: true,
         }
@@ -71,6 +74,7 @@ impl ServerClient {
     /// 创建服务端客户端实例（保留系统代理与正常 TLS 校验）。
     pub fn new(base_url: impl Into<String>, token: impl Into<String>) -> Result<Self, ApiError> {
         let http = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(20))
             .connect_timeout(Duration::from_secs(8))
             .build()
@@ -116,8 +120,29 @@ impl ServerClient {
         body: Option<&B>,
         with_auth: bool,
     ) -> Result<Response, ApiError> {
+        self.send_with_session(method, path, body, with_auth, "")
+            .await
+    }
+
+    async fn send_with_session<B: Serialize>(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&B>,
+        with_auth: bool,
+        session: &str,
+    ) -> Result<Response, ApiError> {
         self.ensure_base_url()?;
         let mut req = self.http.request(method, self.url(path));
+        if path.starts_with("/api/v2/rooms") {
+            req = req.timeout(Duration::from_secs(6));
+        }
+        if !session.is_empty() {
+            let mut header = reqwest::header::HeaderValue::from_str(session)
+                .map_err(|_| ApiError::other("房间会话无效"))?;
+            header.set_sensitive(true);
+            req = req.header(zhenxin_core::ROOM_SESSION_HEADER, header);
+        }
         if with_auth {
             if self.token.is_empty() {
                 return Err(ApiError::other("尚未配置访问令牌 (Token)"));
@@ -145,11 +170,34 @@ impl ServerClient {
             let code = status.as_u16();
             return Err(ApiError {
                 status: Some(code),
+                code: serde_json::from_str::<serde_json::Value>(&detail)
+                    .ok()
+                    .and_then(|v| v.get("code")?.as_str().map(str::to_owned)),
                 message: format_http_error(status, &detail),
                 retryable: matches!(code, 408 | 429 | 500..=599),
             });
         }
         Ok(resp)
+    }
+
+    pub(crate) async fn room_request<T: DeserializeOwned, B: Serialize>(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&B>,
+        session: &str,
+    ) -> Result<T, ApiError> {
+        let response = self
+            .send_with_session(method, path, body, true, session)
+            .await?;
+        if response.status() == StatusCode::NO_CONTENT {
+            return serde_json::from_value(serde_json::Value::Null)
+                .map_err(|_| ApiError::other("房间接口缺少响应内容"));
+        }
+        response
+            .json()
+            .await
+            .map_err(|err| ApiError::other(format!("解析房间响应失败: {err}")))
     }
 
     pub(crate) async fn request_json<T: DeserializeOwned, B: Serialize>(

@@ -3,7 +3,7 @@ use crate::{
     config::Config,
     db::{self, Database},
     error::{ApiError, Result},
-    lobby, rating_jobs, service,
+    lobby, rating_jobs, rooms, service,
 };
 use axum::{
     extract::{DefaultBodyLimit, Path, Query, State},
@@ -48,6 +48,7 @@ pub fn router(config: Config) -> Result<Router> {
             authorize,
         ));
     let member = Router::new()
+        .merge(rooms::routes(db.clone()))
         .route("/auth/whoami", get(whoami))
         .route("/roster", get(roster))
         .route("/roster/players", post(create))

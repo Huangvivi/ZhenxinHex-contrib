@@ -356,6 +356,11 @@ pub struct AppConfig {
     pub density: UiDensity,
     /// 是否在连接客户端、切号及对局结束时自动增量上传对局。
     pub auto_sync: bool,
+    pub auto_publish_room: bool,
+    pub auto_balance: bool,
+    pub show_team_overlay: bool,
+    pub show_postgame: bool,
+    pub queue_notifications: bool,
     /// 关闭主窗口时是否最小化到系统托盘（否则直接退出）。
     pub minimize_to_tray: bool,
     /// 上传对局时携带的上传者备注名（留空则由客户端自动填入当前召唤师名）。
@@ -407,6 +412,11 @@ impl Default for AppConfig {
             accent: AccentPreset::Default,
             density: UiDensity::Comfortable,
             auto_sync: true,
+            auto_publish_room: true,
+            auto_balance: true,
+            show_team_overlay: true,
+            show_postgame: true,
+            queue_notifications: true,
             minimize_to_tray: true,
             uploader_name: String::new(),
             rail_width: DEFAULT_RAIL_WIDTH,
@@ -644,6 +654,31 @@ pub fn clear_asset_cache() -> Result<(u64, usize), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn room_settings_default_on_and_persist_independently() {
+        let legacy: AppConfig = serde_json::from_str(r#"{"autoSync":false}"#).unwrap();
+        assert!(
+            legacy.auto_publish_room
+                && legacy.auto_balance
+                && legacy.show_team_overlay
+                && legacy.show_postgame
+                && legacy.queue_notifications
+        );
+        let mut json = serde_json::to_value(legacy).unwrap();
+        for key in [
+            "autoPublishRoom",
+            "autoBalance",
+            "showTeamOverlay",
+            "showPostgame",
+            "queueNotifications",
+        ] {
+            assert_eq!(json[key], true);
+            json[key] = false.into();
+            let cfg: AppConfig = serde_json::from_value(json.clone()).unwrap();
+            assert_eq!(serde_json::to_value(cfg).unwrap(), json);
+        }
+    }
 
     #[test]
     fn v2_legacy_auto_enrollment_preference_is_ignored() {

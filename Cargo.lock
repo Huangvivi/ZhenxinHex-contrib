@@ -9441,6 +9441,7 @@ dependencies = [
 name = "zhenxin-app"
 version = "0.3.1"
 dependencies = [
+ "axum",
  "chrono",
  "dirs 6.0.0",
  "gpui-kit",
@@ -9461,6 +9462,7 @@ dependencies = [
  "winresource",
  "zhenxin-core",
  "zhenxin-lcu",
+ "zhenxin-server",
 ]
 
 [[package]]
