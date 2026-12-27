@@ -250,6 +250,25 @@ mod tests {
     }
 
     #[test]
+    fn minimum_width_report_fits_at_each_dpi_with_offer() {
+        for dpi in [96, 120, 144, 192] {
+            let dp = |value: i32| (value * dpi + 48) / 96;
+            let client = Rect {
+                x: WORK.x,
+                y: WORK.y,
+                w: dp(340) + 2 * dp(10),
+                h: WORK.h,
+            };
+            let l = layout(client, client.x, WORK, dpi, Mode::Expanded, true, true);
+            let report = l.report.unwrap();
+            assert_eq!(report.w, dp(340));
+            assert_eq!(report.intersection(client), Some(report));
+            assert_eq!(l.offer.unwrap().bottom(), report.y);
+            assert!(l.team.is_none());
+        }
+    }
+
+    #[test]
     fn timer_only_spends_visible_unpaused_time() {
         let start = Instant::now();
         let mut clock = Countdown::new();

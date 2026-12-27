@@ -843,7 +843,7 @@ pub fn record(db: &Connection, key: &str, query: RecordQuery) -> Result<PlayerRe
         params![player.id, query.champion_id, current.id, query.rated_only],
         |r| read_count(r, 0),
     )?;
-    // 每页只取目标槽位的能力和贡献，不为每条摘要重复读取十人的完整详情。
+    // 能力和贡献只取目标槽位，荣誉复用已读出的整份原始战报。
     let mut stmt = db.prepare_cached(
         "WITH page AS (
            SELECT t.platform_id,t.game_id,min(t.participant_id) AS participant_id,m.game_creation_ms
@@ -876,6 +876,9 @@ pub fn record(db: &Connection, key: &str, query: RecordQuery) -> Result<PlayerRe
         let slot: i32 = row.get(1)?;
         let d: MatchDecision = serde_json::from_str(&row.get::<_, String>(2)?)?;
         let pending_publication = pending_game(db, &game.platform_id, game.game_id)?;
+        let honors = match_honors(&game.participants)
+            .remove(&slot)
+            .unwrap_or_default();
         let my_participant = game
             .participants
             .into_iter()
@@ -899,6 +902,7 @@ pub fn record(db: &Connection, key: &str, query: RecordQuery) -> Result<PlayerRe
             badge: row.get(7)?,
             pending_publication,
             my_participant,
+            honors,
         });
     }
     // 趋势取完整计分历史；仅还原实际参与统计窗口的战报。全量未筛选统计直接取快照。

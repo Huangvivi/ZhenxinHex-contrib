@@ -461,6 +461,19 @@ jobs:
             sha256sum -c "ZhenxinHex-${CLEAN_VERSION}-windows-x64.zip.sha256"
           )
 
+      - name: Set up Node.js for release signing
+        if: needs.resolve-version.outputs.is_prerelease == 'false'
+        uses: actions/setup-node@v6
+        with:
+          node-version: 22
+
+      - name: Sign stable Windows update manifest
+        if: needs.resolve-version.outputs.is_prerelease == 'false'
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+          CLEAN_VERSION: ${{ needs.resolve-version.outputs.clean_version }}
+        run: node .github/scripts/sign-update.mjs "$CLEAN_VERSION" release-assets
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:

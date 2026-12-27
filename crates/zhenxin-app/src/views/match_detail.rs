@@ -13,6 +13,7 @@
 use crate::state::ParticipantAddTarget;
 use crate::theme::{DensityMetrics, Palette};
 use crate::ui::{badge_pill_sized, format_duration, format_timestamp};
+use crate::views::honors;
 use crate::views::roster::delta_display;
 use crate::views::{action_btn, asset_icon_slot, ActionCb, OverrideCb, StrCb};
 use gpui::component::scroll::ScrollableElement as _;
@@ -27,8 +28,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 use zhenxin_core::{
-    Contribution, ContributionQuality, FieldQuality, IngestParticipant, MatchDecision,
-    MatchDetailResponse, ParticipantRatingDelta, PlayerProfile, RatingStatus, SkillEvent,
+    match_honors, Contribution, ContributionQuality, FieldQuality, IngestParticipant,
+    MatchDecision, MatchDetailResponse, MatchHonor, ParticipantRatingDelta, PlayerProfile,
+    RatingStatus, SkillEvent,
 };
 use zhenxin_lcu::{normalize_augment_mode, AugmentRarity, GameAssetCatalog};
 
@@ -839,6 +841,7 @@ pub fn render_match_detail_stage(
         );
 
     let match_key = format!("{}:{}", m.platform_id, m.game_id);
+    let honors_by_slot = match_honors(&m.participants);
     let mut body = div()
         .w_full()
         .px(px(fit.body_px))
@@ -871,6 +874,7 @@ pub fn render_match_detail_stage(
             fit,
             decision,
             &delta_map,
+            &honors_by_slot,
             roster_players,
             icon_cache,
             catalog,
@@ -924,6 +928,7 @@ fn render_team_block(
     fit: FitMetrics,
     decision: &MatchDecision,
     delta_map: &HashMap<i32, &ParticipantRatingDelta>,
+    honors_by_slot: &HashMap<i32, Vec<MatchHonor>>,
     roster_players: &[PlayerProfile],
     icon_cache: &HashMap<String, Arc<RenderImage>>,
     catalog: &GameAssetCatalog,
@@ -1085,6 +1090,9 @@ fn render_team_block(
                 &totals,
                 decision,
                 delta,
+                honors_by_slot
+                    .get(&p.participant_id)
+                    .map_or(&[], Vec::as_slice),
                 roster_players,
                 icon_cache,
                 catalog,
@@ -1131,6 +1139,7 @@ fn render_participant_row(
     totals: &TeamTotals,
     decision: &MatchDecision,
     delta: Option<&ParticipantRatingDelta>,
+    honors: &[MatchHonor],
     roster_players: &[PlayerProfile],
     icon_cache: &HashMap<String, Arc<RenderImage>>,
     catalog: &GameAssetCatalog,
@@ -1349,6 +1358,8 @@ fn render_participant_row(
             palette,
         ));
 
+    // 窄列还需给 MVP/SVP、添加成员按钮和玩家名留位置。
+    let honors_by_name = fit.col_player_min >= 195.0 && add_btn.is_none();
     let col_player = div()
         .flex_1()
         .min_w(px(fit.col_player_min))
@@ -1410,15 +1421,40 @@ fn render_participant_row(
                                 sub_fs,
                             ))
                         })
+                        .when(honors_by_name, |el| {
+                            el.children(honors::strip(
+                                "detail",
+                                match_key,
+                                p.participant_id,
+                                honors,
+                                palette,
+                            ))
+                        })
                         .when_some(add_btn, |el, btn| el.child(btn)),
                 )
                 .child(
                     div()
                         .min_w_0()
-                        .truncate()
-                        .text_size(px(sub_fs))
-                        .text_color(palette.text_muted)
-                        .child(format!("{identity_label}{champ_name} · {gold} · {cs}")),
+                        .flex()
+                        .items_center()
+                        .gap(px(3.))
+                        .child(
+                            div()
+                                .min_w(px(36.))
+                                .truncate()
+                                .text_size(px(sub_fs))
+                                .text_color(palette.text_muted)
+                                .child(format!("{identity_label}{champ_name} · {gold} · {cs}")),
+                        )
+                        .when(!honors_by_name, |el| {
+                            el.children(honors::strip(
+                                "detail",
+                                match_key,
+                                p.participant_id,
+                                honors,
+                                palette,
+                            ))
+                        }),
                 ),
         );
 

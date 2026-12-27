@@ -1,12 +1,7 @@
-//! GitHub Release 自动更新引擎（官方直连校验、公开/自定义下载加速与 Windows 安全静默升级）。
-//!
-//! 关联仓库 `JxQg/ZhenxinHex` 的 Release 工作流产物：
-//! `ZhenxinHex-{version}-windows-x64-setup.exe` 与同名 `.sha256` 校验文件。
-//! 安全边界：
-//! - 默认仅在启动时静默检查版本并提示用户，绝不自动下载或自动安装；
-//! - 第三方加速镜像仅用于加速传输安装包本体（或作无安装权限的版本提醒探测）；
-//! - 版本元数据与 `.sha256` 校验文件强制直连官方 `https://github.com` / `api.github.com`；
-//! - 便携版或缺少官方 `.sha256` 资产时禁止应用内一键安装，仅引导前往官方 Release 页面。
+//! 直连优先的 GitHub Release 更新。镜像只传输文件，信任来自官方直连摘要
+//! 或内置公钥验证的签名清单。启动时仅检查，安装须由用户主动触发。
+
+mod manifest;
 
 use crate::config::{
     apply_github_mirror, is_disallowed_ip, is_disallowed_mirror_url, update_download_dir,
@@ -51,7 +46,7 @@ pub enum UpdateCheckOutcome {
     Available(ReleaseInfo),
 }
 
-/// 已下载并通过官方 SHA-256 完整性校验的安装包。
+/// 已下载并通过官方摘要或签名清单中的 SHA-256 完整性校验的安装包。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifiedInstaller {
     pub path: PathBuf,
@@ -540,7 +535,8 @@ impl Resolve for PublicOnlyDnsResolver {
 fn build_http_client(timeout_secs: u64, redirect: Policy) -> Result<Client, String> {
     Client::builder()
         .timeout(Duration::from_secs(timeout_secs))
-        .connect_timeout(Duration::from_secs(10))
+        .connect_timeout(Duration::from_secs(5))
+        .read_timeout(Duration::from_secs(15))
         .redirect(redirect)
         .user_agent(USER_AGENT)
         .build()
@@ -550,7 +546,8 @@ fn build_http_client(timeout_secs: u64, redirect: Policy) -> Result<Client, Stri
 fn build_mirror_http_client(timeout_secs: u64, redirect: Policy) -> Result<Client, String> {
     Client::builder()
         .timeout(Duration::from_secs(timeout_secs))
-        .connect_timeout(Duration::from_secs(10))
+        .connect_timeout(Duration::from_secs(5))
+        .read_timeout(Duration::from_secs(15))
         .redirect(redirect)
         .no_proxy()
         .dns_resolver(Arc::new(PublicOnlyDnsResolver))
@@ -569,27 +566,6 @@ fn truncate_notes(raw: &str) -> String {
     }
 }
 
-fn extract_repo_release_tag(raw_url: &str) -> Option<String> {
-    let parsed = Url::parse(raw_url.trim()).ok()?;
-    if !matches!(parsed.scheme(), "http" | "https") || parsed.path().contains("..") {
-        return None;
-    }
-    let marker = format!("/{GITHUB_REPO}/releases/tag/").to_ascii_lowercase();
-    let path = parsed.path();
-    let path_lower = path.to_ascii_lowercase();
-    let idx = path_lower.find(&marker)?;
-    let rest = &path[idx + marker.len()..];
-    let (tag, tail) = rest.split_once('/').unwrap_or((rest, ""));
-    if tag.is_empty() || !tail.is_empty() {
-        return None;
-    }
-    let decoded = urlencoding::decode(tag).ok()?.into_owned();
-    if decoded.is_empty() || decoded.contains(['/', '\\', '?', '#']) {
-        return None;
-    }
-    Some(decoded)
-}
-
 fn now_millis() -> u128 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -597,27 +573,134 @@ fn now_millis() -> u128 {
         .unwrap_or(0)
 }
 
-/// 检查 GitHub Release 最新版本。
-///
-/// 优先直连官方 GitHub API；若直连失败且已配置加速节点，则回退经镜像重定向解析版本号，
-/// 但重定向结果仅标记 `official_verified = false`，只做提醒而不开放应用内一键安装。
+/// 同一个资源逐站尝试。保留失败来源，不把自定义代理 URL 或查询参数写到界面。
+async fn with_fallback<T, F: std::future::Future<Output = Result<T, String>>>(
+    preset: GithubMirrorPreset,
+    mut attempt: impl FnMut(GithubMirrorPreset) -> F,
+) -> Result<T, String> {
+    let mut errors = Vec::new();
+    for source in std::iter::once(GithubMirrorPreset::Direct).chain(preset.fallbacks()) {
+        match attempt(source).await {
+            Ok(outcome) => return Ok(outcome),
+            Err(err) => {
+                let label = if source == GithubMirrorPreset::Direct {
+                    "GitHub"
+                } else {
+                    source.label()
+                };
+                errors.push(format!("{label}：{err}"));
+            }
+        }
+    }
+    Err(errors.join("；"))
+}
+
+fn source_client(
+    target: &str,
+    source: GithubMirrorPreset,
+    custom_url: &str,
+    timeout: u64,
+) -> Result<(Client, String), String> {
+    if source == GithubMirrorPreset::Direct {
+        Ok((
+            build_http_client(timeout, official_redirect_policy(10))?,
+            target.to_owned(),
+        ))
+    } else {
+        let url = apply_github_mirror(target, source, custom_url)?;
+        Ok((
+            build_mirror_http_client(timeout, mirror_redirect_policy(10))?,
+            url,
+        ))
+    }
+}
+
+/// 读取签名清单时不能信任代理的重定向标签、文件名或摘要。
+async fn signed_release(
+    source: GithubMirrorPreset,
+    custom_url: &str,
+    expected: Option<&ReleaseInfo>,
+) -> Result<ReleaseInfo, String> {
+    let path = expected.map_or_else(
+        || "latest/download".to_owned(),
+        |r| format!("download/{}", r.tag_name),
+    );
+    let target = format!(
+        "https://github.com/{GITHUB_REPO}/releases/{path}/{}",
+        manifest::FILENAME
+    );
+    let (client, url) = source_client(&target, source, custom_url, 15)?;
+    let response = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| format!("请求更新清单失败：{}", e.without_url()))?;
+    let bytes = read_metadata(response, MAX_SHA256_BYTES).await?;
+    let signed = manifest::verify(&bytes)?;
+    if let Some(expected) = expected {
+        match_release(expected, &signed)?;
+    }
+    Ok(signed)
+}
+
+fn match_release(expected: &ReleaseInfo, signed: &ReleaseInfo) -> Result<(), String> {
+    if expected.version != signed.version
+        || expected.installer_name != signed.installer_name
+        || expected.tag_name != signed.tag_name
+        || expected.installer_url != signed.installer_url
+        || expected
+            .installer_size
+            .is_some_and(|n| Some(n) != signed.installer_size)
+    {
+        return Err("清单版本或安装包与所选更新不一致".into());
+    }
+    Ok(())
+}
+
+fn signed_outcome(release: ReleaseInfo) -> Result<UpdateCheckOutcome, String> {
+    let latest = parse_semver_tag(&release.version)?;
+    match latest.cmp_precedence(&parse_semver_tag(CURRENT_VERSION)?) {
+        std::cmp::Ordering::Less => Err("签名清单版本低于当前客户端，已拒绝".into()),
+        std::cmp::Ordering::Greater => Ok(UpdateCheckOutcome::Available(release)),
+        std::cmp::Ordering::Equal => Ok(UpdateCheckOutcome::UpToDate {
+            current_version: CURRENT_VERSION.to_string(),
+            latest_version: latest.to_string(),
+            note: Some("已通过发布签名验证".into()),
+        }),
+    }
+}
+
 pub async fn check_latest_release(
     preset: GithubMirrorPreset,
     custom_url: &str,
 ) -> Result<UpdateCheckOutcome, String> {
-    match check_via_api().await {
-        Ok(outcome) => Ok(outcome),
-        Err(api_err) => {
-            if preset == GithubMirrorPreset::Direct {
-                return Err(format!("{api_err}（可尝试在下方切换 GitHub 下载加速节点）"));
+    let result = with_fallback(preset, |source| async move {
+        if source == GithubMirrorPreset::Direct {
+            match check_via_api().await {
+                Ok(result) => Ok(result),
+                Err(api_error) => signed_release(source, custom_url, None)
+                    .await
+                    .and_then(signed_outcome)
+                    .map_err(|err| format!("{api_error}，{err}")),
             }
-            check_via_mirror_redirect(preset, custom_url)
-                .await
-                .map_err(|mirror_err| {
-                    format!("GitHub API 检查失败（{api_err}），加速回退亦失败（{mirror_err}）")
-                })
+        } else {
+            signed_outcome(signed_release(source, custom_url, None).await?)
+        }
+    })
+    .await?;
+    // 官方返回了版本却没有裸摘要时，仅允许同一版本的有效签名补足信任。
+    if let UpdateCheckOutcome::Available(ref release) = result {
+        if !release.can_install() {
+            if let Ok(signed) = with_fallback(preset, |source| {
+                signed_release(source, custom_url, Some(release))
+            })
+            .await
+            {
+                return Ok(UpdateCheckOutcome::Available(signed));
+            }
         }
     }
+    Ok(result)
 }
 
 fn parse_release_from_dto(
@@ -644,7 +727,14 @@ fn parse_release_from_dto(
         });
     }
 
+    if dto.tag_name != format!("v{clean_version}") || !latest_ver.build.is_empty() {
+        return Err("非规范稳定版标签".into());
+    }
     let canonical_exe = canonical_installer_name(&clean_version);
+    let canonical_url = format!(
+        "https://github.com/{GITHUB_REPO}/releases/download/{}/{canonical_exe}",
+        dto.tag_name
+    );
     let canonical_sha = format!("{canonical_exe}.sha256");
     let html_url = if is_official_release_page_url(&dto.html_url) {
         dto.html_url
@@ -658,7 +748,7 @@ fn parse_release_from_dto(
     let installer = dto
         .assets
         .iter()
-        .find(|a| a.name.eq_ignore_ascii_case(&canonical_exe))
+        .find(|a| a.name == canonical_exe)
         .ok_or_else(|| {
             format!(
                 "发现新版本 v{clean_version}，但未找到规范 Windows 安装包资产（{canonical_exe}）"
@@ -667,15 +757,17 @@ fn parse_release_from_dto(
     if !is_safe_installer_name(&installer.name) {
         return Err(format!("安装包文件名不安全: {}", installer.name));
     }
-    if !is_official_release_download_url(&installer.browser_download_url) {
+    if installer.browser_download_url != canonical_url
+        || installer
+            .size
+            .is_some_and(|n| !(1..=MAX_INSTALLER_BYTES).contains(&n))
+    {
         return Err("安装包下载地址不是官方 GitHub Release HTTPS 地址，已拒绝".to_string());
     }
 
-    let sha_asset = dto
-        .assets
-        .iter()
-        .find(|a| a.name.eq_ignore_ascii_case(&canonical_sha))
-        .filter(|a| is_official_release_download_url(&a.browser_download_url));
+    let sha_asset = dto.assets.iter().find(|a| {
+        a.name == canonical_sha && a.browser_download_url == format!("{canonical_url}.sha256")
+    });
     let (sha256_url, official_verified, notes) = match sha_asset {
         Some(asset) => (
             Some(asset.browser_download_url.clone()),
@@ -705,6 +797,7 @@ fn parse_release_from_dto(
         installer_size: installer.size,
         sha256_url,
         official_verified,
+        signed_sha256: None,
     }))
 }
 
@@ -723,99 +816,10 @@ async fn check_via_api() -> Result<UpdateCheckOutcome, String> {
                 format!("请求 GitHub Release API 失败: {e}")
             }
         })?;
-    let status = resp.status();
-    if !status.is_success() {
-        return Err(format!("GitHub API 返回 HTTP {}", status.as_u16()));
-    }
-    let dto: GithubReleaseDto = resp
-        .json()
-        .await
-        .map_err(|e| format!("解析 GitHub Release 响应失败: {e}"))?;
+    let dto: GithubReleaseDto =
+        serde_json::from_slice(&read_metadata(resp, 2 * 1024 * 1024).await?)
+            .map_err(|e| format!("解析 GitHub Release 响应失败: {e}"))?;
     parse_release_from_dto(CURRENT_VERSION, dto)
-}
-
-async fn check_via_mirror_redirect(
-    preset: GithubMirrorPreset,
-    custom_url: &str,
-) -> Result<UpdateCheckOutcome, String> {
-    let latest_url = format!("https://github.com/{GITHUB_REPO}/releases/latest");
-    let mirrored_url = apply_github_mirror(&latest_url, preset, custom_url)?;
-    let parsed_mirrored = Url::parse(&mirrored_url).map_err(|e| format!("加速地址无效: {e}"))?;
-    if is_disallowed_redirect_host(&parsed_mirrored) {
-        return Err("已拦截不安全的加速请求地址（仅允许公网 HTTPS）".to_string());
-    }
-
-    let no_redirect = build_mirror_http_client(15, Policy::none())?;
-    let resp = no_redirect
-        .get(&mirrored_url)
-        .send()
-        .await
-        .map_err(|e| format!("加速地址请求失败: {e}"))?;
-    let mut found_tag = None;
-    if resp.status().is_redirection() {
-        if let Some(loc) = resp
-            .headers()
-            .get(reqwest::header::LOCATION)
-            .and_then(|v| v.to_str().ok())
-        {
-            let resolved = parsed_mirrored
-                .join(loc)
-                .ok()
-                .map(|u| u.to_string())
-                .unwrap_or_else(|| loc.to_string());
-            if let Ok(parsed_loc) = Url::parse(&resolved) {
-                if !is_disallowed_redirect_host(&parsed_loc) {
-                    found_tag = extract_repo_release_tag(&resolved);
-                }
-            }
-        }
-    }
-    if found_tag.is_none() {
-        let follow_client = build_mirror_http_client(15, mirror_redirect_policy(8))?;
-        let head_resp = follow_client
-            .head(&mirrored_url)
-            .send()
-            .await
-            .map_err(|e| format!("加速重定向跟随失败: {e}"))?;
-        if head_resp.status().is_success() || head_resp.status().is_redirection() {
-            found_tag = extract_repo_release_tag(head_resp.url().as_str());
-        }
-    }
-    let tag_name = found_tag.ok_or_else(|| "未能从加速响应中解析合法的仓库最新标签".to_string())?;
-    let latest_ver = parse_semver_tag(&tag_name)?;
-    let current = parse_semver_tag(CURRENT_VERSION)?;
-    let clean_version = latest_ver.to_string();
-    if !latest_ver.pre.is_empty() {
-        return Ok(UpdateCheckOutcome::UpToDate {
-            current_version: current.to_string(),
-            latest_version: current.to_string(),
-            note: Some(format!("镜像探测到预发布标签 v{clean_version}，已跳过")),
-        });
-    }
-    if latest_ver.cmp_precedence(&current).is_le() {
-        return Ok(UpdateCheckOutcome::UpToDate {
-            current_version: current.to_string(),
-            latest_version: clean_version,
-            note: None,
-        });
-    }
-    let installer_name = canonical_installer_name(&clean_version);
-    let installer_url =
-        format!("https://github.com/{GITHUB_REPO}/releases/download/{tag_name}/{installer_name}");
-    let html_url = format!("https://github.com/{GITHUB_REPO}/releases/tag/{tag_name}");
-    Ok(UpdateCheckOutcome::Available(ReleaseInfo {
-        version: clean_version,
-        tag_name,
-        notes: "当前仅通过加速节点探测到新版本，无法直连 GitHub 官方核验校验和；请前往 GitHub Release 手动核验下载，或恢复官方直连后重新检查。"
-            .to_string(),
-        html_url,
-        published_at: None,
-        installer_name,
-        installer_url,
-        installer_size: None,
-        sha256_url: None,
-        official_verified: false,
-    }))
 }
 
 /// 拉取官方 `.sha256` 校验文本（仅访问官方 HTTPS 渠道，不经第三方加速镜像；仍遵循系统代理配置）。
@@ -824,73 +828,103 @@ async fn fetch_official_sha256_text(sha_url: &str) -> Result<String, String> {
         return Err("校验文件地址不是官方 GitHub Release HTTPS 地址，已拒绝".to_string());
     }
     let client = build_http_client(20, official_redirect_policy(6))?;
-    let mut resp = client
+    let resp = client
         .get(sha_url)
         .send()
         .await
         .map_err(|e| format!("直连官方拉取 SHA-256 校验文件失败: {e}"))?;
-    let status = resp.status();
-    if !status.is_success() {
-        return Err(format!(
-            "直连官方拉取 SHA-256 校验文件返回 HTTP {}",
-            status.as_u16()
-        ));
+    String::from_utf8(read_metadata(resp, MAX_SHA256_BYTES).await?)
+        .map_err(|_| "SHA-256 校验文件不是有效 UTF-8 文本".to_string())
+}
+
+async fn read_metadata(mut resp: reqwest::Response, limit: usize) -> Result<Vec<u8>, String> {
+    if !resp.status().is_success() {
+        return Err(format!("HTTP {}", resp.status().as_u16()));
     }
-    if resp
-        .content_length()
-        .is_some_and(|len| len > MAX_SHA256_BYTES as u64)
-    {
-        return Err("SHA-256 校验文件体积异常，已拒绝".to_string());
+    if resp.content_length().is_some_and(|len| len > limit as u64) {
+        return Err("更新元数据超出大小限制".into());
     }
     let mut buf = Vec::new();
     while let Some(chunk) = resp
         .chunk()
         .await
-        .map_err(|e| format!("读取官方 SHA-256 校验文件失败: {e}"))?
+        .map_err(|e| format!("读取更新元数据失败：{}", e.without_url()))?
     {
-        if buf.len().saturating_add(chunk.len()) > MAX_SHA256_BYTES {
-            return Err("SHA-256 校验文件体积异常，已拒绝".to_string());
+        if buf.len().saturating_add(chunk.len()) > limit {
+            return Err("更新元数据超出大小限制".into());
         }
         buf.extend_from_slice(&chunk);
     }
-    String::from_utf8(buf).map_err(|e| format!("SHA-256 校验文件不是有效 UTF-8 文本: {e}"))
+    Ok(buf)
 }
 
-/// 流式下载安装包到更新暂存目录，并使用官方直连 `.sha256` 执行完整性校验。
-///
-/// - 第三方加速镜像仅用于传输安装包本体；镜像失败时自动回退直连官方下载地址。
-/// - `.sha256` 校验文件始终强制直连官方 HTTPS，缺失或不匹配时一律拒绝安装。
+fn validate_install_target(release: &ReleaseInfo) -> Result<(), String> {
+    let version = Version::parse(&release.version).map_err(|_| "安装版本格式无效")?;
+    let name = canonical_installer_name(&release.version);
+    let url = format!(
+        "https://github.com/{GITHUB_REPO}/releases/download/v{}/{name}",
+        release.version
+    );
+    if !release.can_install()
+        || !version.pre.is_empty()
+        || !version.build.is_empty()
+        || version
+            .cmp_precedence(&parse_semver_tag(CURRENT_VERSION)?)
+            .is_le()
+        || release.tag_name != format!("v{version}")
+        || release.installer_name != name
+        || !is_safe_installer_name(&name)
+        || release.installer_url != url
+        || release
+            .installer_size
+            .is_some_and(|size| !(1..=MAX_INSTALLER_BYTES).contains(&size))
+        || release
+            .sha256_url
+            .as_ref()
+            .is_some_and(|u| *u != format!("{url}.sha256"))
+        || release
+            .signed_sha256
+            .as_deref()
+            .is_some_and(|hash| !is_sha256_hex(hash) || release.installer_size.is_none())
+    {
+        return Err("安装版本、下载地址或可信校验信息不符合要求".into());
+    }
+    Ok(())
+}
+
+/// 下载前锁定可信摘要。不得从第三方接收未签名的 .sha256。
+async fn installer_digest(
+    release: &ReleaseInfo,
+    preset: GithubMirrorPreset,
+    custom_url: &str,
+) -> Result<(String, Option<u64>), String> {
+    if let Some(hash) = &release.signed_sha256 {
+        return Ok((hash.clone(), release.installer_size));
+    }
+    let sha_url = release.sha256_url.as_deref().ok_or("缺少官方校验地址")?;
+    if let Ok(text) = fetch_official_sha256_text(sha_url).await {
+        let hash =
+            parse_sha256_file(&text, &release.installer_name).ok_or("官方摘要格式或文件名无效")?;
+        return Ok((hash, release.installer_size));
+    }
+    let signed = with_fallback(preset, |source| {
+        signed_release(source, custom_url, Some(release))
+    })
+    .await?;
+    Ok((
+        signed.signed_sha256.ok_or("缺少签名摘要")?,
+        signed.installer_size,
+    ))
+}
+
 pub async fn download_and_verify_installer(
     release: &ReleaseInfo,
     preset: GithubMirrorPreset,
     custom_url: &str,
     on_progress: impl Fn(u64, Option<u64>),
 ) -> Result<VerifiedInstaller, String> {
-    if !release.official_verified {
-        return Err(
-            "该版本尚未通过官方 GitHub API 与 .sha256 校验资产核验，已禁止应用内下载安装"
-                .to_string(),
-        );
-    }
-    let expected_name = canonical_installer_name(&release.version);
-    if !is_safe_installer_name(&release.installer_name)
-        || !release.installer_name.eq_ignore_ascii_case(&expected_name)
-    {
-        return Err("安装包文件名不符合规范或存在安全风险，已取消下载".to_string());
-    }
-    if !is_official_release_download_url(&release.installer_url) {
-        return Err("安装包官方下载地址无效，已取消下载".to_string());
-    }
-    let sha_url = release
-        .sha256_url
-        .as_deref()
-        .filter(|u| is_official_release_download_url(u))
-        .ok_or_else(|| "缺少合法的官方 .sha256 校验文件地址，已禁止安装".to_string())?;
-
-    // 先直连官方拉取可信摘要，避免浪费流量下载无法验证的安装包。
-    let sha_text = fetch_official_sha256_text(sha_url).await?;
-    let expected_hex = parse_sha256_file(&sha_text, &release.installer_name)
-        .ok_or_else(|| "官方 .sha256 校验文件格式无效或与安装包文件名不匹配".to_string())?;
+    validate_install_target(release)?;
+    let (expected_hex, size) = installer_digest(release, preset, custom_url).await?;
 
     let dir = update_download_dir();
     tokio::fs::create_dir_all(&dir)
@@ -903,98 +937,47 @@ pub async fn download_and_verify_installer(
         std::process::id(),
         now_millis()
     ));
-    let mut guard = TempFileGuard::new(part_path.clone());
-
-    let (downloaded, actual_hex) = if preset == GithubMirrorPreset::Direct {
-        let client = build_http_client(300, official_redirect_policy(10))?;
-        download_and_verify_once(
-            &client,
-            &release.installer_url,
-            "官方 HTTPS",
-            &expected_hex,
-            release.installer_size,
-            &part_path,
-            &on_progress,
-        )
-        .await?
-    } else {
-        let mirror_res = match apply_github_mirror(&release.installer_url, preset, custom_url) {
-            Ok(mirrored_url) => match Url::parse(&mirrored_url) {
-                Ok(parsed) if !is_disallowed_redirect_host(&parsed) => {
-                    let client = build_mirror_http_client(300, mirror_redirect_policy(10))?;
-                    download_and_verify_once(
-                        &client,
-                        &mirrored_url,
-                        "加速镜像",
-                        &expected_hex,
-                        release.installer_size,
-                        &part_path,
-                        &on_progress,
-                    )
-                    .await
-                }
-                Ok(_) => Err("已拦截不安全的加速请求地址（仅允许公网 HTTPS）".to_string()),
-                Err(e) => Err(format!("加速地址无效: {e}")),
-            },
-            Err(err) => Err(err),
-        };
-        match mirror_res {
-            Ok(res) => res,
-            Err(mirror_err) => {
-                let _ = tokio::fs::remove_file(&part_path).await;
-                tracing::warn!("加速镜像下载或校验失败，回退官方 HTTPS 重下: {mirror_err}");
-                let official_client = build_http_client(300, official_redirect_policy(10))?;
-                download_and_verify_once(
-                    &official_client,
-                    &release.installer_url,
-                    "官方 HTTPS 回退",
-                    &expected_hex,
-                    release.installer_size,
-                    &part_path,
-                    &on_progress,
-                )
-                .await
-                .map_err(|direct_err| {
-                    format!(
-                        "加速镜像下载失败（{mirror_err}），回退官方 HTTPS 亦失败（{direct_err}）"
-                    )
-                })?
-            }
+    let mut guard = with_fallback(preset, |source| {
+        let request = source_client(&release.installer_url, source, custom_url, 300);
+        let path = &part_path;
+        let hash = &expected_hex;
+        let progress = &on_progress;
+        async move {
+            let (client, url) = request?;
+            download_and_verify_once(&client, &url, hash, size, path, progress).await
         }
-    };
-    on_progress(downloaded, Some(downloaded));
-
+    })
+    .await?;
     tokio::fs::rename(&part_path, &final_path)
         .await
         .map_err(|e| format!("替换更新安装包文件失败（原有文件已保留）: {e}"))?;
     guard.disarm();
     Ok(VerifiedInstaller {
         path: final_path,
-        sha256: actual_hex,
+        sha256: expected_hex,
     })
 }
 
 async fn download_and_verify_once(
     client: &Client,
     url: &str,
-    source_label: &str,
     expected_hex: &str,
     hint_size: Option<u64>,
     part_path: &Path,
     on_progress: &impl Fn(u64, Option<u64>),
-) -> Result<(u64, String), String> {
-    let mut resp = send_installer_request(client, url, source_label).await?;
+) -> Result<TempFileGuard, String> {
+    on_progress(0, hint_size);
+    let mut resp = send_installer_request(client, url).await?;
     if let Some(len) = resp.content_length() {
-        if len > MAX_INSTALLER_BYTES {
-            return Err(format!(
-                "{source_label}安装包体积（{len} 字节）超过安全上限（{MAX_INSTALLER_BYTES} 字节），已中止"
-            ));
+        if len > MAX_INSTALLER_BYTES || hint_size.is_some_and(|size| size != len) {
+            return Err("安装包体积超限或与发布信息不符".into());
         }
     }
     let total = resp
         .content_length()
         .or(hint_size)
         .filter(|&n| n <= MAX_INSTALLER_BYTES);
+    let guard = TempFileGuard::new(part_path.to_owned());
     let mut file = tokio::fs::File::create(part_path)
         .await
         .map_err(|e| format!("创建临时安装包文件失败: {e}"))?;
@@ -1005,13 +988,15 @@ async fn download_and_verify_once(
     while let Some(chunk) = resp
         .chunk()
         .await
-        .map_err(|e| format!("读取{source_label}安装包数据流失败: {e}"))?
+        .map_err(|e| format!("读取安装包数据流失败：{}", e.without_url()))?
     {
         let next_size = downloaded.saturating_add(chunk.len() as u64);
-        if next_size > MAX_INSTALLER_BYTES {
-            return Err(format!(
-                "{source_label}安装包下载体积超过安全上限（{MAX_INSTALLER_BYTES} 字节），已中止"
-            ));
+        if next_size
+            > hint_size
+                .unwrap_or(MAX_INSTALLER_BYTES)
+                .min(MAX_INSTALLER_BYTES)
+        {
+            return Err("安装包下载体积超限".into());
         }
         file.write_all(&chunk)
             .await
@@ -1027,38 +1012,29 @@ async fn download_and_verify_once(
         .await
         .map_err(|e| format!("刷新临时安装包缓冲失败: {e}"))?;
     drop(file);
-    on_progress(downloaded, total);
-    if downloaded == 0 {
-        return Err(format!("{source_label}下载的安装包内容为空"));
+    if downloaded == 0 || hint_size.is_some_and(|size| size != downloaded) {
+        return Err("安装包内容为空或不完整".into());
     }
 
     let actual_hex = hasher.finalize_hex();
     if !actual_hex.eq_ignore_ascii_case(expected_hex) {
-        return Err(format!(
-            "安装包来自{source_label}，SHA-256 校验失败（期望 {expected_hex}，实际 {actual_hex}）"
-        ));
+        return Err("安装包 SHA-256 校验失败".into());
     }
-    Ok((downloaded, actual_hex))
+    on_progress(downloaded, Some(downloaded));
+    Ok(guard)
 }
 
-async fn send_installer_request(
-    client: &Client,
-    url: &str,
-    source_label: &str,
-) -> Result<reqwest::Response, String> {
+async fn send_installer_request(client: &Client, url: &str) -> Result<reqwest::Response, String> {
     let resp = client.get(url).send().await.map_err(|e| {
         if e.is_timeout() {
-            format!("{source_label}下载安装包超时")
+            "下载安装包超时".to_string()
         } else {
-            format!("{source_label}下载安装包失败: {e}")
+            format!("下载安装包失败：{}", e.without_url())
         }
     })?;
     let status = resp.status();
     if !status.is_success() {
-        return Err(format!(
-            "{source_label}下载安装包返回 HTTP {}",
-            status.as_u16()
-        ));
+        return Err(format!("下载安装包返回 HTTP {}", status.as_u16()));
     }
     Ok(resp)
 }
@@ -1580,6 +1556,134 @@ mod tests {
     use super::*;
     use crate::config::validate_github_mirror_custom;
 
+    #[tokio::test]
+    async fn fallback_restarts_interrupted_download_and_rejects_corrupt_mirror() {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        use GithubMirrorPreset::*;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/installer", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move {
+            for body in ["a", "bad", "abc"] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = BufReader::new(&mut stream);
+                let mut line = String::new();
+                while request.read_line(&mut line).await.unwrap() != 0 && line != "\r\n" {
+                    line.clear();
+                }
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\n{body}"
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+                stream.shutdown().await.unwrap();
+            }
+        });
+        let mut attempts = Vec::new();
+        let progress = std::cell::RefCell::new(Vec::new());
+        let path = std::env::temp_dir().join(format!(
+            "zh-test-{}-{}.part",
+            std::process::id(),
+            now_millis()
+        ));
+        let client = Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(3))
+            .build()
+            .unwrap();
+        let digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let record = |n, _| progress.borrow_mut().push(n);
+        let guard = with_fallback(Auto, |source| {
+            assert!(!path.exists());
+            attempts.push(source);
+            download_and_verify_once(&client, &url, digest, Some(3), &path, &record)
+        })
+        .await
+        .unwrap();
+        task.await.unwrap();
+        assert_eq!(attempts, [Direct, GhProxyCom, GhFastTop]);
+        assert_eq!(progress.borrow().iter().filter(|n| **n == 0).count(), 3);
+        assert_eq!(progress.borrow().last(), Some(&3));
+        assert_eq!(std::fs::read(&path).unwrap(), b"abc");
+        drop(guard);
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn stale_signed_manifest_does_not_stop_mirror_fallback() {
+        use GithubMirrorPreset::*;
+        let mut attempts = Vec::new();
+        let result = with_fallback(Auto, |source| {
+            attempts.push(source);
+            std::future::ready(match source {
+                Direct => Err("offline".into()),
+                GhProxyCom => Err("更新清单签名无效".into()),
+                GhFastTop | GhProxyNet => signed_outcome(ReleaseInfo {
+                    version: if source == GhFastTop {
+                        "0.0.1"
+                    } else {
+                        CURRENT_VERSION
+                    }
+                    .into(),
+                    ..Default::default()
+                }),
+                _ => unreachable!(),
+            })
+        })
+        .await;
+        assert!(matches!(result, Ok(UpdateCheckOutcome::UpToDate { .. })));
+        assert_eq!(attempts, [Direct, GhProxyCom, GhFastTop, GhProxyNet]);
+    }
+
+    #[tokio::test]
+    async fn explicit_mirrors_never_contact_another_provider() {
+        use GithubMirrorPreset::*;
+        for (preset, expected) in [
+            (Direct, vec![Direct]),
+            (Custom, vec![Direct, Custom]),
+            (GhProxyNet, vec![Direct, GhProxyNet]),
+        ] {
+            let mut attempts = Vec::new();
+            let result = with_fallback(preset, |source| {
+                attempts.push(source);
+                std::future::ready(Err::<(), _>("offline".to_string()))
+            })
+            .await;
+            assert!(result.is_err());
+            assert_eq!(attempts, expected);
+        }
+    }
+
+    #[test]
+    fn installation_is_bound_to_the_selected_stable_release() {
+        let release = |version: &str| {
+            let name = canonical_installer_name(version);
+            ReleaseInfo {
+                installer_url: format!(
+                    "https://github.com/{GITHUB_REPO}/releases/download/v{version}/{name}"
+                ),
+                installer_name: name,
+                installer_size: Some(3),
+                version: version.to_string(),
+                tag_name: format!("v{version}"),
+                signed_sha256: Some("aa".repeat(32)),
+                ..Default::default()
+            }
+        };
+        let r = release("99.1.0");
+        assert!(validate_install_target(&r).is_ok());
+        for v in ["0.0.1", CURRENT_VERSION, "99.1.0-rc.1", "99.1.0+build"] {
+            assert!(validate_install_target(&release(v)).is_err());
+        }
+        assert!(match_release(&r, &release("99.0.0")).is_err());
+        let mut wrong = r.clone();
+        wrong.installer_size = Some(4);
+        assert!(match_release(&r, &wrong).is_err());
+        wrong.installer_url.push_str("?other=1");
+        assert!(validate_install_target(&wrong).is_err());
+        let mut untrusted = r;
+        untrusted.signed_sha256 = None;
+        assert!(validate_install_target(&untrusted).is_err());
+    }
+
     #[test]
     fn semver_comparison_handles_prefixes_prerelease_and_strict_rules() {
         assert!(is_newer_version("0.1.0", "0.1.1").unwrap());
@@ -1673,17 +1777,6 @@ mod tests {
         assert!(!is_official_release_page_url(
             "https://evil.example/JxQg/ZhenxinHex/releases/tag/v0.2.0"
         ));
-        assert_eq!(
-            extract_repo_release_tag(
-                "https://gh-proxy.com/https://github.com/JxQg/ZhenxinHex/releases/tag/v0.2.0"
-            )
-            .as_deref(),
-            Some("v0.2.0")
-        );
-        assert!(
-            extract_repo_release_tag("https://evil.example/other/repo/releases/tag/v9.9.9")
-                .is_none()
-        );
 
         assert!(is_allowed_official_redirect_url(
             &Url::parse("https://release-assets.githubusercontent.com/a").unwrap()

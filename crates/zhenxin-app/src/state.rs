@@ -287,6 +287,14 @@ pub struct ReleaseInfo {
     pub sha256_url: Option<String>,
     /// 是否来自官方 GitHub API 且同时匹配规范命名的安装包与 `.sha256` 校验资产。
     pub official_verified: bool,
+    /// 仅由内置公钥验签成功的清单填写；绝不使用代理返回的裸摘要。
+    pub signed_sha256: Option<String>,
+}
+
+impl ReleaseInfo {
+    pub fn can_install(&self) -> bool {
+        (self.official_verified && self.sha256_url.is_some()) || self.signed_sha256.is_some()
+    }
 }
 
 /// 客户端自动更新流程阶段。
@@ -950,6 +958,7 @@ impl RoomViewState {
 /// 后台 Tokio 线程发往 UI 线程的状态更新事件。
 #[derive(Clone, Debug)]
 pub enum AppEvent {
+    WelcomeVerified(Result<(), String>),
     LcuUpdated(LcuStatus),
     CommunityUpdated {
         config_gen: u64,
@@ -1087,6 +1096,10 @@ pub enum AppEvent {
 /// UI 线程向后台 Tokio 线程发送的命令。
 #[derive(Clone, Debug)]
 pub enum AppCommand {
+    VerifyWelcome {
+        server_url: String,
+        token: String,
+    },
     RoomAction(crate::community::RoomAction),
     RoomPreferences {
         auto_publish: bool,

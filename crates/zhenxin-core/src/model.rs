@@ -1,4 +1,4 @@
-use crate::{CaptureInfo, Contribution, MatchDecision, RatingStatus, SkillEvent};
+use crate::{CaptureInfo, Contribution, MatchDecision, MatchHonor, RatingStatus, SkillEvent};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -364,6 +364,8 @@ pub struct PlayerMatchSummary {
     pub is_valid_custom: bool,
     pub manual_override: Option<bool>,
     pub my_participant: IngestParticipant,
+    #[serde(default)]
+    pub honors: Vec<MatchHonor>,
     pub delta: Option<i32>,
     pub score_after: Option<i32>,
 }

@@ -906,12 +906,12 @@ fn render_update_card(
         );
 
     let is_installed = install_kind.is_installed();
-    let rel_verified = update.release.as_ref().is_some_and(|r| r.official_verified);
+    let rel_verified = update.release.as_ref().is_some_and(|r| r.can_install());
     let can_in_app_install = is_installed && rel_verified;
     let install_block_reason = if update.release.is_some() {
         install_kind.block_reason().or_else(|| {
             (!rel_verified).then_some(
-                "该版本尚未通过官方 GitHub API 与 .sha256 校验文件核验，已禁止应用内一键安装，请前往 GitHub Release 手动核验下载或恢复直连后重新检查。",
+                "缺少可信的官方摘要或签名清单，无法一键安装。请重新检查或前往 GitHub Release 手动核验。",
             )
         })
     } else {
@@ -1262,7 +1262,7 @@ fn render_update_card(
                                 .text_size(px(density.fs_xs))
                                 .text_color(palette.text_muted)
                                 .child(
-                                    "关联 JxQg/ZhenxinHex 安装包 Release；若直连较慢可切换公开加速节点或自定义前缀",
+                                    "优先直连 GitHub。自动模式失败后依次尝试 gh-proxy.com、ghfast.top、ghproxy.net；指定节点时仅用该节点兜底。代理安装包须通过官方摘要或签名清单校验。",
                                 ),
                         ),
                 )

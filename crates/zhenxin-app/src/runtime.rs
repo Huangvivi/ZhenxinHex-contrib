@@ -1207,13 +1207,11 @@ impl WorkerState {
         let preset = self.github_mirror;
         let custom_url = self.github_mirror_custom_url.clone();
         let itx = self.internal_tx.clone();
-        if manual {
-            self.emit(AppEvent::UpdateStateChanged(UpdateState {
-                phase: UpdatePhase::Checking,
-                message: Some("正在检查 GitHub Release 最新版本...".to_string()),
-                ..UpdateState::default()
-            }));
-        }
+        self.emit(AppEvent::UpdateStateChanged(UpdateState {
+            phase: UpdatePhase::Checking,
+            message: Some("正在检查 GitHub Release 最新版本...".to_string()),
+            ..UpdateState::default()
+        }));
         tokio::spawn(async move {
             let result = updater::check_latest_release(preset, &custom_url).await;
             let _ = itx.send(InternalMsg::UpdateCheckFinished {
@@ -1228,13 +1226,12 @@ impl WorkerState {
         if self.update_busy {
             return;
         }
-        if !release.official_verified {
+        if !release.can_install() {
             self.emit(AppEvent::UpdateStateChanged(UpdateState {
                 phase: UpdatePhase::Available,
                 release: Some(release),
                 error: Some(
-                    "该版本尚未通过官方 GitHub API 与 .sha256 校验资产核验，请前往 GitHub Release 手动下载"
-                        .to_string(),
+                    "缺少可信的官方摘要或签名清单，请前往 GitHub Release 手动核验下载".to_string(),
                 ),
                 last_checked_at: Some(now_secs()),
                 ..UpdateState::default()
@@ -1256,7 +1253,7 @@ impl WorkerState {
             phase: UpdatePhase::Downloading,
             release: Some(release.clone()),
             total_bytes: release.installer_size,
-            message: Some("正在校验官方摘要并下载安装包...".to_string()),
+            message: Some("正在核验更新信息并下载安装包...".to_string()),
             last_checked_at: Some(now_secs()),
             ..UpdateState::default()
         }));
@@ -1277,9 +1274,7 @@ impl WorkerState {
                         release: Some(progress_release.clone()),
                         downloaded_bytes: downloaded,
                         total_bytes: total,
-                        message: Some(
-                            "正在下载安装包（镜像失败将自动回退官方直连）...".to_string(),
-                        ),
+                        message: Some("正在下载安装包，完成后将校验完整性...".to_string()),
                         last_checked_at: Some(now_secs()),
                         ..UpdateState::default()
                     }));
@@ -1398,6 +1393,14 @@ impl WorkerState {
                 self.collaboration.input.auto_publish = auto_publish;
                 self.collaboration.input.auto_balance = auto_balance;
                 self.update_collaboration();
+            }
+            AppCommand::VerifyWelcome { server_url, token } => {
+                // 校验草稿不能更改当前连接、离线名单或自动同步状态。
+                let tx = self.event_tx.clone();
+                tokio::spawn(async move {
+                    let result = crate::welcome::verify(&server_url, &token).await;
+                    let _ = tx.send(AppEvent::WelcomeVerified(result));
+                });
             }
             AppCommand::ReloadConfig {
                 config_gen,
@@ -2116,6 +2119,7 @@ async fn run_loop(
                         state.update_manual_promoted = false;
                         if mirror_gen != state.mirror_config_gen && !manual {
                             tracing::debug!("丢弃过期的自动更新检查结果（加速配置已切换）");
+                            state.emit(AppEvent::UpdateStateChanged(UpdateState::default()));
                             continue;
                         }
                         match result {
@@ -2141,11 +2145,11 @@ async fn run_loop(
                                 }));
                             }
                             Ok(UpdateCheckOutcome::Available(release)) => {
-                                let msg = if release.official_verified {
-                                    format!("发现新版本 v{}，请点击确认下载并安装", release.version)
+                                let msg = if release.can_install() {
+                                    format!("发现新版本 v{}，可点击更新", release.version)
                                 } else {
                                     format!(
-                                        "发现新版本 v{}，但无法核验官方校验文件，请前往 GitHub Release 手动下载",
+                                        "发现新版本 v{}，但缺少可信校验信息，请前往 GitHub Release 手动下载",
                                         release.version
                                     )
                                 };
@@ -2158,18 +2162,12 @@ async fn run_loop(
                                 }));
                             }
                             Err(err) => {
-                                if manual {
-                                    state.emit(AppEvent::UpdateStateChanged(UpdateState {
-                                        phase: UpdatePhase::Error,
-                                        error: Some(err),
-                                        last_checked_at: Some(now_secs()),
-                                        ..UpdateState::default()
-                                    }));
-                                } else {
-                                    tracing::debug!(
-                                        "启动时自动检查更新未成功（已静默忽略）: {err}"
-                                    );
-                                }
+                                state.emit(AppEvent::UpdateStateChanged(UpdateState {
+                                    phase: UpdatePhase::Error,
+                                    error: Some(err),
+                                    last_checked_at: Some(now_secs()),
+                                    ..UpdateState::default()
+                                }));
                             }
                         }
                     }
@@ -2194,7 +2192,7 @@ async fn run_loop(
                                     downloaded_bytes: downloaded,
                                     total_bytes: total,
                                     message: Some(
-                                        "安装包已通过官方 SHA-256 校验，正在启动安装程序..."
+                                        "安装包已通过 SHA-256 校验，正在启动安装程序..."
                                             .to_string(),
                                     ),
                                     last_checked_at: Some(now_secs()),
@@ -2222,7 +2220,7 @@ async fn run_loop(
                         }
                     }
                     InternalMsg::AutoCheckUpdateTimer => {
-                        if state.auto_check_update && !state.update_busy {
+                        if state.auto_check_update && !state.update_busy && state.update_task_id == 0 {
                             state.spawn_check_update(false);
                         }
                     }

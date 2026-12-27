@@ -3,6 +3,7 @@
 use crate::state::{RecordViewState, SummonerSnapshot};
 use crate::theme::{DensityMetrics, Palette};
 use crate::ui::{badge_pill_sized, confidence_badge, format_duration, format_timestamp};
+use crate::views::honors;
 use crate::views::match_detail::{captured_stat, kda_text, status_badge};
 use crate::views::roster::{delta_display, last_rated_delta, placement_text, win_rate_text};
 use crate::views::{
@@ -1251,11 +1252,14 @@ fn render_match_row(
     .map_or_else(|| "—".into(), format_k);
     let plat = m.platform_id.clone();
     let gid = m.game_id;
+    let match_key = format!("{plat}:{gid}");
     let badge_fs = (density.fs_xs - 0.5).max(10.0);
     let champ_sz = if density.is_compact { 30.0 } else { 34.0 };
 
     div()
-        .id(("rec-match-row", idx))
+        .id(gpui::SharedString::from(format!(
+            "rec-match-row/{match_key}"
+        )))
         .relative()
         .pl(px(density.pad_card))
         .pr(px(density.pad_card))
@@ -1284,6 +1288,7 @@ fn render_match_row(
         )
         .child(
             div()
+                .flex_1()
                 .flex()
                 .items_center()
                 .gap_3()
@@ -1306,6 +1311,7 @@ fn render_match_row(
                 ))
                 .child(
                     div()
+                        .flex_1()
                         .min_w_0()
                         .flex()
                         .flex_col()
@@ -1332,6 +1338,13 @@ fn render_match_row(
                                     };
                                     el.child(badge_pill_sized(badge, bg, fg, badge_fs))
                                 })
+                                .children(honors::strip(
+                                    "record",
+                                    &match_key,
+                                    p.participant_id,
+                                    &m.honors,
+                                    palette,
+                                ))
                                 .when(fields.pending_publication, |el| {
                                     el.child(badge_pill_sized(
                                         "历史变更待发布",

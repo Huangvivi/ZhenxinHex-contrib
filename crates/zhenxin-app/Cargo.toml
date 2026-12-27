@@ -26,6 +26,8 @@ tracing-subscriber.workspace = true
 zhenxin-core.workspace = true
 zhenxin-lcu.workspace = true
 semver = "1"
+base64.workspace = true
+ring = "0.17"
 url = "2"
 urlencoding.workspace = true
 

@@ -1277,6 +1277,105 @@ async fn invalid_capture_cannot_enter_through_the_first_upload() {
 }
 
 #[tokio::test]
+async fn record_reports_only_the_players_full_match_honors() {
+    let (_tmp, app) = setup();
+    seed(&app).await;
+    let mut full = kiwi(1);
+    for p in &mut full.participants {
+        p.capture.time_ccing_others = Some(0);
+    }
+    let first = &mut full.participants[0];
+    first.gold_earned = 20_000;
+    first.total_minions_killed = 140;
+    first.neutral_minions_killed = 22;
+    first.kills = 9;
+    first.assists = 9;
+    first.total_damage_taken = 20_002;
+    first.capture.time_ccing_others = Some(61);
+    first.total_heal = 4_000;
+    // 对手（且不在名单内）并列经济第一、独占击杀第一。
+    full.participants[9].gold_earned = 20_000;
+    full.participants[9].kills = 10;
+    // 即使该参赛者不是可能的第一名，缺少其治疗数据也不能判定全场最高。
+    full.participants[8].capture.total_heal = FieldQuality::Missing;
+    let mut partial = kiwi(2);
+    partial.participants.pop();
+    ingest(&app, &[full, partial]).await;
+
+    let raw = read(&app, "/api/v2/players/p1/record").await;
+    let record: PlayerRecordResponse = serde_json::from_value(raw.clone()).unwrap();
+    let complete = record.matches.iter().find(|row| row.game_id == 1).unwrap();
+    assert_eq!(
+        complete
+            .honors
+            .iter()
+            .map(|h| (h.kind, h.value, h.tied))
+            .collect::<Vec<_>>(),
+        [
+            (HonorKind::Gold, 20_000, true),
+            (HonorKind::Farm, 162, false),
+            (HonorKind::Assists, 9, false),
+            (HonorKind::DamageTaken, 20_002, false),
+            (HonorKind::Control, 61, false),
+        ]
+    );
+    let incomplete = record.matches.iter().find(|row| row.game_id == 2).unwrap();
+    assert!(incomplete.honors.is_empty());
+    let filtered: PlayerRecordResponse = serde_json::from_value(
+        read(
+            &app,
+            "/api/v2/players/p1/record?champion_id=1&page=2&page_size=1",
+        )
+        .await,
+    )
+    .unwrap();
+    let [summary] = filtered.matches.as_slice() else {
+        panic!("expected exactly one match on the second page");
+    };
+    assert_eq!(summary.game_id, complete.game_id);
+    let full_detail = detail(&app, summary.game_id).await;
+    let by_slot = match_honors(&full_detail.match_data.participants);
+    assert_eq!(
+        summary.honors,
+        by_slot[&summary.my_participant.participant_id]
+    );
+    assert_eq!(summary.honors, complete.honors);
+    let row = raw["matches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["gameId"] == 1)
+        .unwrap();
+    assert_eq!(
+        row["honors"][3],
+        json!({"kind": "damageTaken", "value": 20_002, "tied": false})
+    );
+}
+
+#[test]
+fn old_record_response_without_honors_defaults_to_empty() {
+    let row = PlayerMatchSummary {
+        game_id: 1,
+        my_participant: game(1).participants.remove(0),
+        ..Default::default()
+    };
+    let mut old = serde_json::to_value(PlayerRecordResponse {
+        matches: vec![row.clone()],
+        total_matches: 1,
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(old["matches"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("honors")
+        .is_some());
+    let parsed: PlayerRecordResponse = serde_json::from_value(old).unwrap();
+    assert_eq!(parsed.matches[0], row);
+    assert!(parsed.matches[0].honors.is_empty());
+}
+
+#[tokio::test]
 async fn partial_samples_do_not_mix_kda_denominators_or_turn_missing_into_zero() {
     let (_tmp, app) = setup();
     seed(&app).await;

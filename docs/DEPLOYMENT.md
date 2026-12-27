@@ -2,9 +2,9 @@
 
 本指南介绍如何通过 Docker Compose 部署 `zhenxin-server`、配置双令牌鉴权、挂载 HTTPS 反向代理、备份 SQLite 数据库以及配置桌面客户端。
 
-> **适用版本：v0.4.0。** 第 2 节只适用于全新空库。从 v0.2.0 升级请先执行第 4 节的备份与隔离演练，不要直接在原数据目录上无备份启动新版。客户端与服务端须同步切换。
+> **适用版本：v0.4.1。** 第 2 节只适用于全新空库。从 v0.2.0 升级请先执行第 4 节的备份与隔离演练，不要直接在原数据目录上无备份启动新版。客户端与服务端须同步切换。
 
-从 v0.3.x 升级不需要额外的数据库迁移。先备份，再将服务端镜像更新至 `v0.4.0`，确认 `/api/health` 返回 `version: 0.4.0`，然后升级客户端。共享房间、候补和会话只在单个进程内保存，重启会清空；建议在对局间隙升级。反向代理需转发 `Authorization` 和 `X-Room-Session`，不要缓存 `/api/v2/rooms` 下的响应或记录这些请求头。
+从 v0.3.x 或 v0.4.0 升级不需要额外的数据库迁移。先备份，再将服务端镜像更新至 `v0.4.1`，确认 `/api/health` 返回 `version: 0.4.1`，然后升级客户端。共享房间、候补和会话只在单个进程内保存，重启会清空；建议在对局间隙升级。反向代理需转发 `Authorization` 和 `X-Room-Session`，不要缓存 `/api/v2/rooms` 下的响应或记录这些请求头。
 
 ## 1. 环境准备
 
@@ -13,7 +13,7 @@
 
 ## 2. 快速部署（Docker Compose）
 
-仓库根目录已提供 `docker-compose.yml` 与 `.env.example`。在独立部署目录中操作，建议先把 Compose 的 `image:` 固定到明确发布标签（如 `ghcr.io/jxqg/zhenxinhex-server:v0.4.0`）或经过核验的镜像摘要，避免因 `latest` 漂移导致跨大版本误升。
+仓库根目录已提供 `docker-compose.yml` 与 `.env.example`。在独立部署目录中操作，建议先把 Compose 的 `image:` 固定到明确发布标签（如 `ghcr.io/jxqg/zhenxinhex-server:v0.4.1`）或经过核验的镜像摘要，避免因 `latest` 漂移导致跨大版本误升。
 
 ### 第一步：生成并填写 `.env`
 
@@ -81,6 +81,21 @@ curl -fsS -H "Authorization: Bearer $MEMBER_TOKEN" http://127.0.0.1:8787/api/v2/
 # 使用 Admin Token 校验角色
 curl -fsS -H "Authorization: Bearer $ADMIN_TOKEN" http://127.0.0.1:8787/api/v2/auth/whoami
 ```
+
+### Windows 客户端更新签名
+
+稳定版发布流程核对安装包与 `.sha256` 后，通过 `.github/scripts/sign-update.mjs` 生成 `ZhenxinHex-update.json`。该资产把版本、仓库、安装包名、大小和摘要作为一个整体签名。客户端用编译时内置的公钥验签并自行构造下载地址。预发布版不生成稳定版清单。
+
+签名密钥与服务端成员令牌、管理员密钥无关。GitHub Actions 仓库 Secret `UPDATE_SIGNING_KEY` 只存 **Ed25519 PKCS#8 DER 的 Base64**，`.github/update-public-key.txt` 只存匹配的 32 字节原始公钥的 Base64。私钥不得写入仓库、命令行参数或日志。缺少私钥、密钥不匹配或签名自检失败会阻止 GitHub Release 发布。更换公钥前，应先为旧客户端安排可信的迁移路径，否则仅能通过官方直连或手动升级。
+
+本地安装 Node.js 22 后执行 `cargo test --locked -p zhenxin-app node_sign_update_interoperates_with_rust_verifier -- --nocapture`，使用独立临时密钥验证发布脚本和客户端的兼容性，不读取正式私钥。没有 Node.js 时此测试会提示跳过。
+
+**检查与恢复（仅仓库维护者）**：客户端用户和服务端部署者不需要配置签名密钥，也不要把它写入 `.env`。
+
+1. 在 GitHub 仓库 **Settings → Secrets and variables → Actions → Repository secrets** 查找 `UPDATE_SIGNING_KEY`。已存在时不要覆盖。也可用 `gh secret list --repo JxQg/ZhenxinHex` 查看名称和更新时间，不能读回密钥内容。
+2. 仅在 Secret 丢失且持有与仓库公钥匹配的私钥备份时，使用 **New repository secret** 恢复。名称填 `UPDATE_SIGNING_KEY`，值填上述单行 Base64，不含 PEM 头尾。也可在本机运行 `gh secret set UPDATE_SIGNING_KEY --repo JxQg/ZhenxinHex`，在隐藏输入提示中粘贴，不要使用命令行明文参数。
+3. 在 **Actions → Release Build → Publish GitHub Release** 检查 `Sign stable Windows update manifest` 是否成功，并确认稳定版附件中有 `ZhenxinHex-update.json`。只有这一步使用正式密钥。本地互操作测试不能证明线上 Secret 与公钥匹配。
+4. 如果原私钥丢失且没有备份，无法从公钥或 GitHub 恢复原值。不要单独替换 Secret 或关闭验签。需安排公钥迁移，并告知旧客户端用户通过官方直连或手动下载过渡版本。
 
 ## 3. HTTPS 反向代理
 
@@ -168,7 +183,7 @@ sha256sum -c "$archive.sha256" && mkdir -m 700 ./rehearsal && tar -xzf "$archive
 
 ## 5. 桌面客户端连接配置
 
-1. 打开 ZhenxinHex 客户端进入 **设置** 页面。
+1. 首次打开 ZhenxinHex 时，可在欢迎弹窗输入地址和成员令牌，点击 **连接服务器**。校验成功后自动保存。若已跳过引导或需要更换配置，进入 **设置** 页面。
 2. 填写 **服务端地址**（仅根地址，如 `http://127.0.0.1:8787` 或 `https://hex.example.com`，不追加 `/api/v2`）。
 3. 填写对应口令：普通成员填 **成员访问令牌**（`MEMBER_TOKEN`）；管理员如需解锁管理模块，请在 **管理员服务器密钥（可选）** 中额外填写 `ADMIN_TOKEN`。
 4. 点击 **保存并校验**，确认底部状态栏显示 `服务端在线` 和正确的角色徽章；管理员密钥校验通过后顶栏导航会显示独立的 **管理** 模块。

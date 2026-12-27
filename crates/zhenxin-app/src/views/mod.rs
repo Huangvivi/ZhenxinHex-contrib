@@ -1,6 +1,7 @@
 //! ZhenxinHex 各主视图模块与公共 UI 辅助组件。
 
 pub mod admin;
+pub(crate) mod honors;
 pub mod match_detail;
 pub mod record;
 pub mod room;

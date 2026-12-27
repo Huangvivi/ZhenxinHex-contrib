@@ -1,6 +1,6 @@
 # ZhenxinHex 架构与算法说明
 
-> 适用版本：v0.4.0。算法和参数见[评分方案](RATING_V2.md)，迁移与回退见[部署指南](DEPLOYMENT.md)。
+> 适用版本：v0.4.1。算法和参数见[评分方案](RATING_V2.md)，迁移与回退见[部署指南](DEPLOYMENT.md)。
 
 ## 1. 整体架构
 

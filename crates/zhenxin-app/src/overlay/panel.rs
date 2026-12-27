@@ -1,12 +1,12 @@
 use super::{logic::position, OfferBoard, Palette, TeamBoard};
-use crate::views::{asset_icon_slot, match_detail, roster::delta_display};
+use crate::views::{asset_icon_slot, honors, match_detail, roster::delta_display};
 use gpui::{
     div, px, Context, Div, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement,
     Render, RenderImage, StatefulInteractiveElement, Styled, Window,
 };
 use std::{cell::RefCell, collections::HashMap, rc::Rc, sync::Arc};
 use winapi::shared::windef::HWND;
-use zhenxin_core::{MatchDetailResponse, RatingStatus};
+use zhenxin_core::{match_honors, MatchDetailResponse, RatingStatus};
 
 type Game = (String, i64);
 
@@ -286,7 +286,9 @@ impl Panel {
         let game = &detail.match_data;
         let decision = &detail.decision;
         let key = (game.platform_id.clone(), game.game_id);
+        let match_key = format!("{}:{}", game.platform_id, game.game_id);
         let slots = match_detail::slot_ratings(detail);
+        let honors_by_slot = match_honors(&game.participants);
         let mine = game
             .participants
             .iter()
@@ -404,11 +406,28 @@ impl Panel {
                             )))
                             .child(
                                 div()
-                                    .truncate()
-                                    .text_size(px(10.))
+                                    .min_w_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(3.))
                                     .line_height(px(12.))
-                                    .text_color(p.text_secondary)
-                                    .child(champion.to_owned()),
+                                    .child(
+                                        div()
+                                            .min_w(px(26.))
+                                            .truncate()
+                                            .text_size(px(10.))
+                                            .text_color(p.text_secondary)
+                                            .child(champion.to_owned()),
+                                    )
+                                    .children(honors::strip(
+                                        "postgame",
+                                        &match_key,
+                                        m.participant_id,
+                                        honors_by_slot
+                                            .get(&m.participant_id)
+                                            .map_or(&[], Vec::as_slice),
+                                        p,
+                                    )),
                             ),
                     )
                     .child(

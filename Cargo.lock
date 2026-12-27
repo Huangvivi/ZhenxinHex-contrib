@@ -9439,9 +9439,10 @@ dependencies = [
 
 [[package]]
 name = "zhenxin-app"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "axum",
+ "base64 0.22.1",
  "chrono",
  "dirs 6.0.0",
  "gpui-kit",
@@ -9449,6 +9450,7 @@ dependencies = [
  "image",
  "raw-window-handle",
  "reqwest",
+ "ring",
  "semver",
  "serde",
  "serde_json",
@@ -9467,14 +9469,14 @@ dependencies = [
 
 [[package]]
 name = "zhenxin-core"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "zhenxin-lcu"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -9496,7 +9498,7 @@ dependencies = [
 
 [[package]]
 name = "zhenxin-server"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "axum",
  "chrono",

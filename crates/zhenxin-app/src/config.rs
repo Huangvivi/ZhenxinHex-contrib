@@ -133,8 +133,11 @@ impl UiDensity {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GithubMirrorPreset {
-    /// 不使用加速，直连 GitHub 官方地址。
+    /// 旧版本的默认值 direct 迁移到自动；用户新选的仅直连独立持久化。
     #[default]
+    #[serde(alias = "direct")]
+    Auto,
+    #[serde(rename = "direct_only")]
     Direct,
     /// 公开加速节点：gh-proxy.com。
     GhProxyCom,
@@ -147,7 +150,8 @@ pub enum GithubMirrorPreset {
 }
 
 impl GithubMirrorPreset {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
+        Self::Auto,
         Self::Direct,
         Self::GhProxyCom,
         Self::GhFastTop,
@@ -157,7 +161,8 @@ impl GithubMirrorPreset {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Direct => "直连 GitHub",
+            Self::Auto => "自动选择（推荐）",
+            Self::Direct => "仅直连",
             Self::GhProxyCom => "gh-proxy.com",
             Self::GhFastTop => "ghfast.top",
             Self::GhProxyNet => "ghproxy.net",
@@ -167,11 +172,20 @@ impl GithubMirrorPreset {
 
     pub fn base_url(self) -> Option<&'static str> {
         match self {
-            Self::Direct => None,
+            Self::Auto | Self::Direct => None,
             Self::GhProxyCom => Some("https://gh-proxy.com/"),
             Self::GhFastTop => Some("https://ghfast.top/"),
             Self::GhProxyNet => Some("https://ghproxy.net/"),
             Self::Custom => None,
+        }
+    }
+
+    /// 所有请求都先走官方。显式指定的节点不再向其他第三方回退。
+    pub fn fallbacks(self) -> Vec<Self> {
+        match self {
+            Self::Auto => vec![Self::GhProxyCom, Self::GhFastTop, Self::GhProxyNet],
+            Self::Direct => vec![],
+            mirror => vec![mirror],
         }
     }
 }
@@ -306,7 +320,7 @@ pub fn apply_github_mirror(
         return Err("目标下载地址必须为合法的 HTTPS URL".to_string());
     }
     let combined = match preset {
-        GithubMirrorPreset::Direct => return Ok(target.to_string()),
+        GithubMirrorPreset::Auto | GithubMirrorPreset::Direct => return Ok(target.to_string()),
         GithubMirrorPreset::Custom => {
             let normalized = validate_github_mirror_custom(custom)?;
             if let Some(placeholder_idx) = normalized.find("{url}") {
@@ -422,7 +436,7 @@ impl Default for AppConfig {
             rail_width: DEFAULT_RAIL_WIDTH,
             dock_width: DEFAULT_DOCK_WIDTH,
             auto_check_update: true,
-            github_mirror: GithubMirrorPreset::Direct,
+            github_mirror: GithubMirrorPreset::Auto,
             github_mirror_custom_url: String::new(),
         }
     }
@@ -451,10 +465,22 @@ impl AppConfig {
     }
 
     /// 判断是否已具备连接服务端的基础配置。
-    #[allow(dead_code)]
     pub fn is_configured(&self) -> bool {
         !self.normalized_server_url().is_empty()
             && (!self.api_token.trim().is_empty() || !self.admin_token.trim().is_empty())
+    }
+
+    /// 通用令牌也可能有管理员权限。更换地址时仅清除从已保存配置沿用的凭据。
+    pub fn inherited_credentials(&self, url: &str, token: &str, admin: &str) -> (bool, bool) {
+        if url.trim().trim_end_matches('/') == self.normalized_server_url() {
+            return (false, false);
+        }
+        let inherited = |value: &str| {
+            let value = value.trim();
+            !value.is_empty()
+                && (value == self.api_token.trim() || value == self.admin_token.trim())
+        };
+        (inherited(token), inherited(admin))
     }
 }
 
@@ -654,6 +680,53 @@ pub fn clear_asset_cache() -> Result<(u64, usize), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn changing_server_does_not_carry_over_either_saved_credential() {
+        let cfg = AppConfig {
+            server_url: "https://old.example/".into(),
+            api_token: "general".into(),
+            admin_token: "admin".into(),
+            ..Default::default()
+        };
+        let check = |url, token, admin| cfg.inherited_credentials(url, token, admin);
+        assert_eq!(
+            check(" https://old.example ", "general", "admin"),
+            (false, false)
+        );
+        assert_eq!(
+            check("https://new.example", "general", "admin"),
+            (true, true)
+        );
+        assert_eq!(
+            check("https://new.example", "new", " admin "),
+            (false, true)
+        );
+        assert_eq!(check("https://new.example", "admin", ""), (true, false));
+        assert_eq!(check("https://new.example", "new", ""), (false, false));
+    }
+
+    #[test]
+    fn legacy_direct_migrates_once_and_explicit_choices_survive() {
+        use GithubMirrorPreset::*;
+        let old: AppConfig = serde_json::from_str(r#"{"githubMirror":"direct"}"#).unwrap();
+        assert_eq!(old.github_mirror, Auto);
+        assert_eq!(
+            old.github_mirror.fallbacks(),
+            [GhProxyCom, GhFastTop, GhProxyNet]
+        );
+        assert!(Direct.fallbacks().is_empty());
+        for choice in GithubMirrorPreset::ALL {
+            let json = serde_json::to_string(&choice).unwrap();
+            assert_eq!(
+                serde_json::from_str::<GithubMirrorPreset>(&json).unwrap(),
+                choice
+            );
+            if !matches!(choice, Direct | Auto) {
+                assert_eq!(choice.fallbacks(), [choice]);
+            }
+        }
+    }
 
     #[test]
     fn room_settings_default_on_and_persist_independently() {
