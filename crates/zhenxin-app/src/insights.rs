@@ -1,6 +1,8 @@
 //! 两个列表独立校验请求号。敌友统计在切号时立即撤销，总战绩不依赖 LCU。
 use crate::{api::ApiError, state::RosterState, AppCommand, NavTab, ZhenxinApp};
-use zhenxin_core::{CustomMatchQuery, CustomMatchesResponse, MatchupsResponse, PlayerMatchup};
+use zhenxin_core::{
+    BalanceMember, CustomMatchQuery, CustomMatchesResponse, MatchupsResponse, PlayerMatchup,
+};
 
 pub struct Load<T> {
     req_id: u64,
@@ -67,10 +69,10 @@ impl Insights {
         &'a self,
         roster: &'a RosterState,
         account: Option<&str>,
-        plan_name: &'a str,
+        member: &'a BalanceMember,
     ) -> (&'a str, Option<&'a PlayerMatchup>) {
         let Some(puuid) = account.filter(|id| zhenxin_core::valid_capture_account(id)) else {
-            return (plan_name, None);
+            return (&member.name, None);
         };
         let current = self.matchups.data.as_ref().is_some_and(|data| {
             roster.matches_publication(&data.run_id, &data.rule_version, data.roster_revision)
@@ -92,7 +94,33 @@ impl Insights {
         } else {
             None
         };
-        (peer.map_or(plan_name, |p| p.display_name.as_str()), peer)
+        let fallback =
+            if member.is_roster_member && !roster.run_id.is_empty() && !roster.from_offline_cache {
+                "访客（已解绑）"
+            } else {
+                &member.name
+            };
+        (peer.map_or(fallback, |p| p.display_name.as_str()), peer)
+    }
+
+    // 仅改浮窗副本中的行标题，不改原方案、成员键和服务端给出的分数。
+    #[cfg(any(windows, test))]
+    pub fn overlay_board(
+        &self,
+        roster: &RosterState,
+        board: &crate::community::TeamBoard,
+    ) -> crate::community::TeamBoard {
+        let mut snapshot = board.clone();
+        for team in [&mut snapshot.plan.blue, &mut snapshot.plan.red] {
+            for member in &mut team.members {
+                let account = board.accounts.get(&member.id).map(String::as_str);
+                let (name, _) = self.board_identity(roster, account, member);
+                if name != member.name {
+                    member.name = name.to_owned();
+                }
+            }
+        }
+        snapshot
     }
 
     pub fn peer(&self, key: &str, member: bool) -> Option<&PlayerMatchup> {
@@ -209,20 +237,47 @@ mod tests {
                 enemy: Default::default(),
             }],
         }));
-        for plan_name in ["旧访客名", "原账号主人"] {
-            let (name, peer) = insights.board_identity(&roster, Some("old-guest"), plan_name);
+        let mut board = crate::community::TeamBoard::default();
+        board.accounts.insert("old".into(), "old-guest".into());
+        board.plan.blue.members.push(BalanceMember {
+            id: "old".into(),
+            name: "旧访客名".into(),
+            ..Default::default()
+        });
+        for was_member in [false, true] {
+            board.plan.blue.members[0].is_roster_member = was_member;
+            let (name, peer) =
+                insights.board_identity(&roster, Some("old-guest"), &board.plan.blue.members[0]);
             assert_eq!(name, "已入册");
             assert_eq!(peer.unwrap().player_id.as_deref(), Some("member"));
+            assert_eq!(
+                insights.overlay_board(&roster, &board).plan.blue.members[0].name,
+                name
+            );
         }
         roster.roster_revision += 1;
         roster.players[0].display_name = "新名称".into();
+        let member = &board.plan.blue.members[0];
         assert_eq!(
-            insights.board_identity(&roster, Some("old-guest"), "旧名"),
+            insights.board_identity(&roster, Some("old-guest"), member),
             ("新名称", None)
         );
         assert_eq!(
-            insights.board_identity(&roster, None, "旧名"),
-            ("旧名", None)
+            insights.overlay_board(&roster, &board).plan.blue.members[0].name,
+            "新名称"
+        );
+        roster.players.clear();
+        assert_eq!(
+            insights.board_identity(&roster, Some("old-guest"), member),
+            ("访客（已解绑）", None)
+        );
+        assert_eq!(
+            insights.overlay_board(&roster, &board).plan.blue.members[0].name,
+            "访客（已解绑）"
+        );
+        assert_eq!(
+            insights.board_identity(&roster, None, member),
+            ("旧访客名", None)
         );
     }
 

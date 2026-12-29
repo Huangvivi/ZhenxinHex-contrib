@@ -501,7 +501,11 @@ impl ZhenxinApp {
                             el.child(team("其他", &m.other, p.text_secondary, false))
                         })
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.select_match(platform.clone(), id);
+                            this.select_match(
+                                crate::state::DetailSource::CustomMatches,
+                                platform.clone(),
+                                id,
+                            );
                             cx.notify();
                         }))
                 }));

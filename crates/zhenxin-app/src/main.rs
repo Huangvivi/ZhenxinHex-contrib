@@ -45,10 +45,10 @@ use gpui::{
 use runtime::RuntimeHandle;
 use single_instance::{AcquireResult, SingleInstanceGuard};
 use state::{
-    sanitize_riot_query, AdminAuthStatus, AppCommand, AppEvent, DockTab, FeedbackScope,
-    FriendSnapshot, LcuStatus, LookupState, LookupTarget, NavTab, ParticipantAddTarget,
-    RecordQueryKey, RecordViewState, RegistrationUpdate, RoomMode, RoomViewState, RosterState,
-    ServerStatus, SyncStatus, UpdatePhase, UpdateState,
+    sanitize_riot_query, AdminAuthStatus, AppCommand, AppEvent, DetailSource, DockTab,
+    FeedbackScope, FriendSnapshot, LcuStatus, LookupState, LookupTarget, NavTab,
+    ParticipantAddTarget, RecordQueryKey, RecordViewState, RegistrationUpdate, RoomMode,
+    RoomViewState, RosterState, ServerStatus, SyncStatus, UpdatePhase, UpdateState,
 };
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -1382,7 +1382,7 @@ impl ZhenxinApp {
 
     fn clear_record_selection(&mut self) {
         self.record.record_req_id = self.record.record_req_id.wrapping_add(1).max(1);
-        self.close_personal_detail();
+        self.record.close_personal_detail();
         self.record.selected_player_id = None;
         self.record.record = None;
         self.record.pending_record_query = None;
@@ -1394,26 +1394,19 @@ impl ZhenxinApp {
         self.record.error_expires_at = None;
     }
 
-    // 个人战绩的默认选择会随 LCU 或名单变化，不应关闭从总战绩独立打开的详情。
-    fn close_personal_detail(&mut self) {
-        if self.active_tab != NavTab::CustomMatches {
-            self.close_match_detail();
-        }
-    }
-
-    fn select_match(&mut self, platform: String, game_id: i64) {
-        let same = self
-            .record
-            .detail_target
-            .as_ref()
-            .is_some_and(|(p, g)| p == &platform && *g == game_id);
+    fn select_match(&mut self, source: DetailSource, platform: String, game_id: i64) {
+        let same = self.record.detail_source == Some(source)
+            && self
+                .record
+                .detail_target
+                .as_ref()
+                .is_some_and(|(p, g)| p == &platform && *g == game_id);
         if same && !self.record.loading_detail {
             self.close_match_detail();
             return;
         }
         if !same {
-            self.record.selected_match = None;
-            self.record.change_detail_session();
+            self.record.reset_detail(Some(source));
         }
         self.record.detail_error = None;
         self.trigger_match_detail_reload(platform, game_id);
@@ -1477,7 +1470,7 @@ impl ZhenxinApp {
                 self.record.selected_player_id = Some(self_id.clone());
                 self.record.champion_filter = None;
                 self.record.page = 1;
-                self.close_personal_detail();
+                self.record.close_personal_detail();
             }
             if allow_fetch {
                 let not_loaded = self
@@ -1533,6 +1526,7 @@ impl ZhenxinApp {
             self.record.selected_player_id = Some(id.clone());
             self.record.champion_filter = None;
             self.record.page = 1;
+            self.record.close_personal_detail();
         }
         if allow_fetch {
             let not_loaded = self
@@ -1688,7 +1682,7 @@ impl ZhenxinApp {
         if self.record.selected_player_id.as_deref() != Some(id.as_str()) {
             self.record.record = None;
             self.record.loaded_record_query = None;
-            self.close_personal_detail();
+            self.record.close_personal_detail();
         }
         self.record.selected_player_id = Some(id.clone());
         self.record.champion_filter = champion_id;
@@ -1812,6 +1806,8 @@ impl ZhenxinApp {
                 "ChampSelect" | "GameStart" | "InProgress" | "Reconnect"
             );
         let input = OverlayInput {
+            roster: &self.roster,
+            insights: &self.insights,
             team: self.community.board.as_ref().filter(|_| {
                 self.cfg.show_team_overlay && self.lcu.phase == "Lobby" && self.room.in_custom_lobby
             }),
@@ -1834,7 +1830,7 @@ impl ZhenxinApp {
                 OverlayAction::OpenDetail(platform, id) => {
                     self.report = None;
                     self.active_tab = NavTab::Record;
-                    self.close_match_detail();
+                    self.record.reset_detail(Some(DetailSource::Postgame));
                     self.trigger_match_detail_reload(platform, id);
                     tray::restore_window_from_tray(window);
                 }
@@ -2173,13 +2169,7 @@ impl ZhenxinApp {
     }
 
     fn close_match_detail(&mut self) {
-        self.record.detail_req_id = self.record.detail_req_id.wrapping_add(1).max(1);
-        self.record.detail_target = None;
-        self.record.selected_match = None;
-        self.record.detail_dirty = false;
-        self.record.change_detail_session();
-        self.record.detail_error = None;
-        self.record.loading_detail = false;
+        self.record.reset_detail(None);
     }
 
     fn cycle_theme(&mut self, window: &Window, cx: &mut Context<Self>) {
@@ -3041,7 +3031,7 @@ impl Render for ZhenxinApp {
                         }),
                         on_select_match: Rc::new(move |plat, gid, _w, cx| {
                             e4.update(cx, |this, cx| {
-                                this.select_match(plat, gid);
+                                this.select_match(DetailSource::Personal, plat, gid);
                                 cx.notify();
                             });
                         }),

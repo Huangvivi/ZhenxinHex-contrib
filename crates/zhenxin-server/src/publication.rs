@@ -614,12 +614,15 @@ pub fn store(
                 "单局临时访客".to_owned()
             } else if let Some((_, seat)) = history.iter().rev().find(|(_, seat)| {
                 // 最近一局可能是借号局，只采用该稳定访客本人账号的名称。
-                id.strip_prefix("guest:") == Some(seat.puuid.as_str()) && !seat.game_name.is_empty()
+                id.strip_prefix("guest:") == Some(seat.puuid.as_str())
+                    && !seat.game_name.trim().is_empty()
             }) {
-                if seat.tag_line.is_empty() {
-                    seat.game_name.clone()
+                let name = seat.game_name.trim();
+                let tag = seat.tag_line.trim();
+                if tag.is_empty() {
+                    name.to_owned()
                 } else {
-                    format!("{}#{}", seat.game_name, seat.tag_line)
+                    format!("{name}#{tag}")
                 }
             } else {
                 "访客".to_owned()

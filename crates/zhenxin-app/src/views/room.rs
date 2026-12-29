@@ -501,7 +501,7 @@ fn render_board(
                                     let (name, peer) = insights.board_identity(
                                         roster,
                                         board.accounts.get(&m.id).map(String::as_str),
-                                        &m.name,
+                                        m,
                                     );
                                     let actual = board.positions.get(&m.id).map(String::as_str);
                                     let mine = !board.my_key.is_empty() && board.my_key == m.id;

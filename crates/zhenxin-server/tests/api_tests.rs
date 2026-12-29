@@ -1931,6 +1931,9 @@ async fn custom_history_filters_before_pagination_and_never_counts_a_match_twice
         read(&app, &list("pageSize=2&page=2")).await["matches"][0]["platformId"],
         "CN"
     );
+    let empty = read(&app, &list("pageSize=2&page=3")).await;
+    assert_eq!(empty["totalMatches"], 4);
+    assert_eq!(empty["matches"], json!([]));
     for (q, n) in [
         ("keyword=sample%23123", 1),
         ("keyword=%25", 0),
@@ -2002,7 +2005,24 @@ async fn custom_history_preserves_corrected_guest_without_rated_samples() {
     second.participants[3].game_name = "Lender".into();
     let mut third = kiwi(3);
     third.participants[3].game_name = "SomeoneElse".into();
-    assert_eq!(ingest(&app, &[first, second, third]).await.valid_custom, 3);
+    let mut blank = kiwi(4);
+    blank.participants[3].game_name = "\t\u{3000} ".into();
+    blank.participants[3].tag_line = "456".into();
+    third.participants[3].tag_line = "\u{3000} ".into();
+    assert_eq!(
+        ingest(&app, &[first, second, third, blank])
+            .await
+            .valid_custom,
+        4
+    );
+    // 最近一局的名字只有空白，已计分的访客快照应沿用再上一局的有效名字，不拼空标签。
+    let peers = matchups(&app, "p1").await;
+    let guest = peers
+        .players
+        .iter()
+        .find(|p| p.guest_puuid.as_deref() == Some("p4"))
+        .unwrap();
+    assert_eq!(guest.display_name, "SomeoneElse");
     for (id, subject) in [(2, "guest:p4"), (3, "temporary")] {
         call(
             &app,
@@ -2014,7 +2034,7 @@ async fn custom_history_preserves_corrected_guest_without_rated_samples() {
         )
         .await;
     }
-    for id in 1..=3 {
+    for id in 1..=4 {
         call(
             &app,
             "PATCH",
@@ -2035,6 +2055,15 @@ async fn custom_history_preserves_corrected_guest_without_rated_samples() {
     assert_eq!(history["totalMatches"], 2);
     assert_eq!(history["matches"][0]["gameId"], 2);
     assert_eq!(history["matches"][0]["blue"][3], "Visitor#123");
+    // 只浏览借号局这一页，仍应回查到筛选时间窗之外的本人名称。
+    let page = read(
+        &app,
+        "/api/v2/matches/custom?sinceMs=1700004000000&pageSize=1&page=3",
+    )
+    .await;
+    assert_eq!(page["totalMatches"], 3);
+    assert_eq!(page["matches"][0]["gameId"], 2);
+    assert_eq!(page["matches"][0]["blue"][3], "Visitor#123");
     for name in ["Lender", "SomeoneElse"] {
         assert_eq!(
             read(&app, &format!("/api/v2/matches/custom?keyword={name}")).await["totalMatches"],
@@ -2042,10 +2071,10 @@ async fn custom_history_preserves_corrected_guest_without_rated_samples() {
         );
     }
     // 补录本身有公开战报，但不能在审核前改写已纠正槽位的访客名。
-    let mut latest = kiwi(5);
+    let mut latest = kiwi(6);
     latest.participants[3].puuid = "p15".into();
     assert_eq!(ingest(&app, &[latest]).await.valid_custom, 1);
-    let mut pending = kiwi(4);
+    let mut pending = kiwi(5);
     pending.participants[3].game_name = "PendingName".into();
     assert_eq!(ingest(&app, &[pending]).await.pending_review, 1);
     assert_eq!(read(&app, visitor).await["totalMatches"], 2);
@@ -2059,7 +2088,10 @@ async fn custom_history_preserves_corrected_guest_without_rated_samples() {
 async fn custom_search_uses_visible_fallback_names_and_no_empty_riot_id() {
     let (_tmp, app) = setup();
     let mut game = kiwi(1);
-    game.participants[1].game_name = "NoTag".into();
+    game.participants[0].game_name = " \t\u{3000}".into();
+    game.participants[0].tag_line = "123".into();
+    game.participants[1].game_name = " NoTag\u{3000}".into();
+    game.participants[1].tag_line = "\u{3000}\t ".into();
     ingest(&app, &[game]).await;
     assert_eq!(
         read(&app, "/api/v2/matches/custom?keyword=%23").await["totalMatches"],

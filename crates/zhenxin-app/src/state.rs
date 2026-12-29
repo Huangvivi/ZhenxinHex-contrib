@@ -419,6 +419,14 @@ impl RosterState {
     }
 }
 
+/// 赛后浮窗也在个人战绩页展示详情，但不依附默认玩家的选择。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DetailSource {
+    Personal,
+    CustomMatches,
+    Postgame,
+}
+
 /// 战绩页状态。
 #[derive(Clone, Debug)]
 pub struct RecordViewState {
@@ -437,6 +445,7 @@ pub struct RecordViewState {
     pub detail_req_id: u64,
     /// 同一抽屉刷新只更新请求号；切换对局、关闭时才刷新会话号。
     pub detail_session_id: u64,
+    pub detail_source: Option<DetailSource>,
     pub detail_target: Option<(String, i64)>,
     pub detail_dirty: bool,
     pub detail_feedback: Option<(bool, String)>,
@@ -463,6 +472,7 @@ impl Default for RecordViewState {
             selected_match: None,
             detail_req_id: 0,
             detail_session_id: 0,
+            detail_source: None,
             detail_target: None,
             detail_dirty: false,
             detail_feedback: None,
@@ -476,9 +486,22 @@ impl Default for RecordViewState {
 }
 
 impl RecordViewState {
-    pub fn change_detail_session(&mut self) {
+    pub fn reset_detail(&mut self, source: Option<DetailSource>) {
+        self.detail_req_id = self.detail_req_id.wrapping_add(1).max(1);
         self.detail_session_id = self.detail_session_id.wrapping_add(1).max(1);
+        self.detail_source = source;
+        self.detail_target = None;
+        self.selected_match = None;
+        self.detail_dirty = false;
         self.detail_feedback = None;
+        self.detail_error = None;
+        self.loading_detail = false;
+    }
+
+    pub fn close_personal_detail(&mut self) {
+        if self.detail_source == Some(DetailSource::Personal) {
+            self.reset_detail(None);
+        }
     }
 
     pub fn apply_detail_feedback(&mut self, session_id: u64, ok: bool, message: String) {
@@ -1279,20 +1302,37 @@ mod tests {
 
     #[test]
     fn late_enrollment_feedback_does_not_move_to_another_match() {
-        let mut record = RecordViewState {
-            detail_target: Some(("CN".into(), 2)),
-            detail_req_id: 3,
-            ..Default::default()
-        };
-        record.change_detail_session();
+        let mut record = RecordViewState::default();
+        record.reset_detail(Some(DetailSource::Personal));
+        record.detail_target = Some(("CN".into(), 2));
         let session = record.detail_session_id;
         record.detail_req_id += 1; // 后台同步重载同一局。
         record.apply_detail_feedback(session, false, "本局".into());
         assert_eq!(record.detail_feedback, Some((false, "本局".into())));
-        record.change_detail_session();
+        record.close_personal_detail();
+        assert!(record.detail_target.is_none());
+        record.reset_detail(Some(DetailSource::Personal));
         record.detail_target = Some(("CN".into(), 3));
         record.apply_detail_feedback(session, true, "旧对局".into());
         assert!(record.detail_feedback.is_none());
+    }
+
+    #[test]
+    fn default_player_reselection_keeps_postgame_and_custom_detail_feedback() {
+        for source in [DetailSource::Postgame, DetailSource::CustomMatches] {
+            let mut record = RecordViewState::default();
+            record.reset_detail(Some(source));
+            record.detail_target = Some(("CN".into(), 7));
+            let session = record.detail_session_id;
+            record.close_personal_detail();
+            record.detail_req_id += 1;
+            record.apply_detail_feedback(session, true, "已入册".into());
+            assert_eq!(record.detail_target, Some(("CN".into(), 7)));
+            assert_eq!(record.detail_feedback, Some((true, "已入册".into())));
+            record.reset_detail(None);
+            record.apply_detail_feedback(session, true, "过期反馈".into());
+            assert!(record.detail_feedback.is_none());
+        }
     }
 
     #[test]
