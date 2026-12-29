@@ -8,8 +8,8 @@
 | --- | --- |
 | `crates/zhenxin-core/src/` | 共享 JSON 契约（`model.rs`、`v2.rs`、`capture.rs`）、共享房间协议（`rooms.rs`）和七项对局荣誉计算（`honors.rs`） |
 | `crates/zhenxin-lcu/src/` | 本机 LCU 凭据与 HTTP 封装（`token.rs`、`http.rs`）、混合资源目录与图标缓存（`assets.rs`）及接口封装（`api/`，含 `api/lobby/room.rs`） |
-| `crates/zhenxin-server/src/` | 启动与配置（`main.rs`、`config.rs`）、鉴权（`auth.rs`）、路由（`routes.rs`）、SQLite WAL 与业务（`db.rs`、`service.rs`、`stats.rs`、`capture.rs`）、评分与分组（`scoring/`、`lobby.rs`）、候选发布（`publication.rs`、`rating_jobs.rs`）、内存共享房间（`rooms/`）和离线审计（`diagnostics.rs`、`bin/rating-audit.rs`） |
-| `crates/zhenxin-app/src/` | GPUI 主入口与单实例引导（`main.rs`、`welcome.rs`、`single_instance.rs`）、后台运行时与协作（`runtime.rs`、`community.rs`、`room_session/`）、浮窗与赛后战报（`overlay/`、`postgame.rs`）、更新器（`updater.rs`、`updater/manifest.rs`）、配置与接口（`config.rs`、`api.rs`、`admin_v2.rs`、`theme.rs`、`tray.rs`、`state.rs`）以及界面（`ui/`、`views/`） |
+| `crates/zhenxin-server/src/` | 启动与配置（`main.rs`、`config.rs`）、鉴权（`auth.rs`）、路由（`routes.rs`）、SQLite WAL 与业务（`db.rs`、`service.rs`、`stats.rs`、`capture.rs`）、客户端自报与战绩查询（`insights.rs`）、评分与分组（`scoring/`、`lobby.rs`）、候选发布（`publication.rs`、`rating_jobs.rs`）、内存共享房间（`rooms/`）和离线审计（`diagnostics.rs`、`bin/rating-audit.rs`） |
+| `crates/zhenxin-app/src/` | GPUI 主入口与单实例引导（`main.rs`、`welcome.rs`、`single_instance.rs`）、后台运行时与协作（`runtime.rs`、`community.rs`、`room_session/`）、敌友胜率和总战绩的请求状态与界面（`insights.rs`、`views/insights.rs`）、浮窗与赛后战报（`overlay/`、`postgame.rs`）、更新器（`updater.rs`、`updater/manifest.rs`）、配置与接口（`config.rs`、`api.rs`、`admin_v2.rs`、`theme.rs`、`tray.rs`、`state.rs`）以及界面（`ui/`、`views/`） |
 | `docker-compose.yml`、`.env.example` | 服务端容器编排和环境变量模板 |
 | `packaging/windows/ZhenxinHex.iss` | Windows Inno Setup 安装包脚本（默认版本号 `MyAppVersion`） |
 | `.github/workflows/ci.yml` | `push` / `pull_request` 到 `main`、`master` 时执行的 CI 检查与 Docker 冒烟测试 |

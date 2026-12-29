@@ -162,7 +162,7 @@ impl ServerClient {
                     self.base_url
                 ))
             } else {
-                ApiError::retryable_network(format!("网络请求失败: {e}"))
+                ApiError::retryable_network(format!("网络请求失败: {}", e.without_url()))
             }
         })?;
         let status = resp.status();
@@ -211,7 +211,7 @@ impl ServerClient {
         let resp = self.send_raw(method, path, body, with_auth).await?;
         resp.json::<T>()
             .await
-            .map_err(|e| ApiError::other(format!("解析服务端响应失败: {e}")))
+            .map_err(|e| ApiError::other(format!("解析服务端响应失败: {}", e.without_url())))
     }
 
     /// 健康检查（公开接口）。

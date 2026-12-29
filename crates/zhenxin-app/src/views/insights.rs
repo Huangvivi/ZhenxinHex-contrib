@@ -109,7 +109,7 @@ impl ZhenxinApp {
     pub(crate) fn render_matchups(&self, p: Palette, d: DensityMetrics, cx: &Context<Self>) -> Div {
         let mut root = div().w_full().flex().flex_col().gap(px(d.gap));
         let data = &self.insights.matchups;
-        let account = self.lcu.summoner.as_ref();
+        let account = self.lcu.logged_in();
         let app = cx.entity();
         let header = card(p, d)
             .flex()
@@ -149,7 +149,7 @@ impl ZhenxinApp {
                 )
             });
         root = root.child(header);
-        if !self.lcu.connected || account.is_none() {
+        if account.is_none() {
             return root.child(message(
                 "请先登录 LOL 客户端，查看与其他玩家的交手记录。",
                 p,
@@ -163,7 +163,15 @@ impl ZhenxinApp {
             return root.child(message(error, p, d));
         }
         let Some(response) = &data.data else {
-            return root.child(message("正在加载敌友胜率…", p, d));
+            return root.child(message(
+                if data.loading {
+                    "正在加载敌友胜率…"
+                } else {
+                    "请刷新敌友胜率。"
+                },
+                p,
+                d,
+            ));
         };
         if response.players.is_empty() {
             return root.child(message("当前账号还没有共同参与的计分局。", p, d));
@@ -260,11 +268,7 @@ impl ZhenxinApp {
 
     pub(crate) fn search_custom_matches(&mut self, cx: &Context<Self>) {
         self.insights.query.keyword = self.custom_search.read(cx).value().trim().to_owned();
-        self.insights.query.since_ms = self
-            .insights
-            .days
-            .map(|n| chrono::Utc::now().timestamp_millis() - n * 86_400_000);
-        self.load_custom_matches(1);
+        self.refresh_custom_matches(1);
     }
 
     pub(crate) fn render_custom_matches(
@@ -405,7 +409,7 @@ impl ZhenxinApp {
                                     .update(cx, |input, cx| input.set_value("", w, cx));
                                 this.insights.days = None;
                                 this.insights.query = CustomMatchQuery::default();
-                                this.load_custom_matches(1);
+                                this.refresh_custom_matches(1);
                                 cx.notify();
                             });
                         },
@@ -437,20 +441,18 @@ impl ZhenxinApp {
                 .children(response.matches.iter().enumerate().map(|(i, m)| {
                     let platform = m.platform_id.clone();
                     let id = m.game_id;
-                    let team = |side, label: &str, names: &[String], color| {
+                    let team = |label: &str, names: &[String], color, won: bool| {
                         div()
                             .flex()
                             .gap_2()
                             .min_w_0()
                             .items_center()
-                            .child(div().w(px(46.)).text_color(color).child(format!(
-                                "{label}{}",
-                                if m.winning_team == Some(side) {
-                                    "胜"
-                                } else {
-                                    ""
-                                }
-                            )))
+                            .child(
+                                div()
+                                    .w(px(46.))
+                                    .text_color(color)
+                                    .child(format!("{label}{}", if won { "胜" } else { "" })),
+                            )
                             .child(
                                 div()
                                     .flex_1()
@@ -489,8 +491,15 @@ impl ZhenxinApp {
                                 .child(div().flex_1())
                                 .child(format!("{} #{}  ›", platform, id)),
                         )
-                        .child(team(100, "蓝方", &m.blue, p.blue))
-                        .child(team(200, "红方", &m.red, p.red))
+                        .when(!m.blue.is_empty(), |el| {
+                            el.child(team("蓝方", &m.blue, p.blue, m.winning_team == Some(100)))
+                        })
+                        .when(!m.red.is_empty(), |el| {
+                            el.child(team("红方", &m.red, p.red, m.winning_team == Some(200)))
+                        })
+                        .when(!m.other.is_empty(), |el| {
+                            el.child(team("其他", &m.other, p.text_secondary, false))
+                        })
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.select_match(platform.clone(), id);
                             cx.notify();

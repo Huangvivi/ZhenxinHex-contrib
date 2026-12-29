@@ -81,7 +81,7 @@ pub struct RecordQueryKey {
 pub enum FeedbackScope {
     #[default]
     Global,
-    RecordDetail,
+    RecordDetail(u64),
     Roster,
     Friends,
     Room,
@@ -208,6 +208,12 @@ pub struct LcuStatus {
 }
 
 impl LcuStatus {
+    pub fn logged_in(&self) -> Option<&SummonerSnapshot> {
+        self.summoner
+            .as_ref()
+            .filter(|s| self.connected && zhenxin_core::valid_capture_account(&s.puuid))
+    }
+
     /// 返回中文阶段名称。
     pub fn phase_label(&self) -> &'static str {
         if !self.connected {
@@ -464,6 +470,14 @@ impl Default for RecordViewState {
             loading_detail: false,
             error: None,
             error_expires_at: None,
+        }
+    }
+}
+
+impl RecordViewState {
+    pub fn apply_detail_feedback(&mut self, req_id: u64, ok: bool, message: String) {
+        if self.detail_target.is_some() && self.detail_req_id == req_id {
+            self.detail_feedback = Some((ok, message));
         }
     }
 }
@@ -1256,6 +1270,33 @@ pub enum AppCommand {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn late_enrollment_feedback_does_not_move_to_another_match() {
+        let mut record = RecordViewState {
+            detail_target: Some(("CN".into(), 2)),
+            detail_req_id: 3,
+            ..Default::default()
+        };
+        record.apply_detail_feedback(1, true, "旧对局".into());
+        assert!(record.detail_feedback.is_none());
+        record.apply_detail_feedback(3, false, "本局".into());
+        assert_eq!(record.detail_feedback, Some((false, "本局".into())));
+    }
+
+    #[test]
+    fn login_requires_a_connected_valid_account() {
+        let mut lcu = LcuStatus {
+            connected: true,
+            summoner: Some(SummonerSnapshot::default()),
+            ..Default::default()
+        };
+        assert!(lcu.logged_in().is_none());
+        lcu.summoner.as_mut().unwrap().puuid = "synthetic".into();
+        assert!(lcu.logged_in().is_some());
+        lcu.connected = false;
+        assert!(lcu.logged_in().is_none());
+    }
 
     fn live_room() -> RoomViewState {
         RoomViewState {

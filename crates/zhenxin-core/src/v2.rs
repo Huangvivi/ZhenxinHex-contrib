@@ -234,7 +234,7 @@ pub struct DecisionChange {
     pub is_rated: bool,
 }
 
-/// 仅指本机当前登录账号。不能从同步目标或房间成员推断客户端使用情况。
+/// 客户端自报的当前登录账号。服务端不校验账号归属，不从同步目标或房间成员推断。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ClientAccount {
     pub puuid: String,
@@ -289,6 +289,9 @@ pub struct CustomMatchSummary {
     pub status: RatingStatus,
     pub blue: Vec<String>,
     pub red: Vec<String>,
+    /// 非蓝红两队的参与者，保留名单但不推断胜方。
+    #[serde(default)]
+    pub other: Vec<String>,
     pub winning_team: Option<i32>,
 }
 

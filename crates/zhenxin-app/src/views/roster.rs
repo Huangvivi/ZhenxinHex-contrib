@@ -342,8 +342,18 @@ pub fn render_roster_view(
         .text_color(palette.text_muted)
         .child(div().w(px(36.0)).child("#"))
         .child(div().flex_1().min_w(px(140.0)).child("玩家 / Riot ID"))
-        .child(div().id("client-status-help").w(px(78.)).child("客户端")
-            .tooltip(|w,cx| Tooltip::new("任一绑定账号曾通过客户端连接本服即显示已连接过。展开账号可逐个查看。未确认不等于未安装。") .build(w,cx)))
+        .child(
+            div()
+                .id("client-status-help")
+                .w(px(78.))
+                .child("客户端")
+                .tooltip(|w, cx| {
+                    Tooltip::new(format!(
+                        "任一绑定账号上报即标记，展开账号可逐个查看。\n{CLIENT_REPORT_TIP}"
+                    ))
+                    .build(w, cx)
+                }),
+        )
         .child(div().w(px(76.0)).child("能力分"))
         .child(div().w(px(76.0)).child("定级"))
         .child(div().w(px(62.0)).child("可信度"))
@@ -448,9 +458,11 @@ pub fn render_roster_view(
     root.child(table)
 }
 
+pub(crate) const CLIENT_REPORT_TIP: &str = "基于客户端主动上报，服务端不校验账号归属。\n有上报记录不等于当前在线或仍安装，未确认也不代表未安装。";
+
 pub(crate) fn client_badge(seen: bool, palette: Palette, fs: f32) -> Div {
     let (text, bg, fg) = if seen {
-        ("已连接过", palette.green_soft, palette.green)
+        ("已上报", palette.green_soft, palette.green)
     } else {
         ("未确认", palette.bg_elevated, palette.text_muted)
     };
@@ -594,7 +606,16 @@ fn render_player_row(
         )
         .child(
             div()
+                .id((
+                    if is_formal {
+                        "ros-client-f"
+                    } else {
+                        "ros-client-p"
+                    },
+                    idx,
+                ))
                 .w(px(78.))
+                .tooltip(|w, cx| Tooltip::new(CLIENT_REPORT_TIP).build(w, cx))
                 .child(client_badge(has_client(p, seen), palette, badge_fs)),
         )
         .child(score_cell)
@@ -711,7 +732,7 @@ fn render_player_row(
             .flex()
             .flex_col()
             .gap(px(6.0))
-            .children(p.accounts.iter().map(|acc| {
+            .children(p.accounts.iter().enumerate().map(|(i, acc)| {
                 let label = if acc.tag_line.is_empty() {
                     acc.game_name.clone()
                 } else {
@@ -734,7 +755,11 @@ fn render_player_row(
                                 palette.accent,
                                 badge_fs,
                             ))
-                            .child(client_badge(seen.contains(&acc.puuid), palette, badge_fs))
+                            .child(
+                                client_badge(seen.contains(&acc.puuid), palette, badge_fs)
+                                    .id(("ros-account-client", i))
+                                    .tooltip(|w, cx| Tooltip::new(CLIENT_REPORT_TIP).build(w, cx)),
+                            )
                             .child(div().text_color(palette.text_primary).child(label))
                             .child(
                                 div()

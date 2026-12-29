@@ -22,8 +22,8 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc as tokio_mpsc;
 use tokio::time::{interval, MissedTickBehavior};
 use zhenxin_core::{
-    AuthRole, BindAccountRequest, CreatePlayerRequest, IngestRequest, IngestResponse,
-    KnownIdsRequest, LobbyMemberQuery, LobbyRegistration, LobbyResolveRequest,
+    AuthRole, BindAccountRequest, ClientAccount, CreatePlayerRequest, IngestRequest,
+    IngestResponse, KnownIdsRequest, LobbyMemberQuery, LobbyRegistration, LobbyResolveRequest,
     LobbyResolveResponse, MatchIngestPayload, RosterResponse, UpdatePlayerRequest,
 };
 use zhenxin_lcu::{
@@ -180,6 +180,7 @@ enum InternalMsg {
     ServerProbeFinished {
         config_gen: u64,
         probe_seq: u64,
+        retryable: bool,
         status: ServerStatus,
     },
     SyncFinished {
@@ -227,12 +228,47 @@ enum InternalMsg {
     },
 }
 
+// 同一配置和登录账号只启动一次上报，保留已结束的任务以去重。切号、切服或断线时
+// 丢弃整个状态，同时取消正在等待退避或网络响应的任务。
+struct ClientReport {
+    config_gen: u64,
+    puuid: String,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for ClientReport {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+async fn report_with_retry(
+    client: &ServerClient,
+    account: &ClientAccount,
+    delays: &[u64],
+) -> Result<(), ApiError> {
+    let mut delays = delays.iter();
+    loop {
+        match client.report_client(account).await {
+            Err(err) if err.is_retryable_server_error() => {
+                let Some(&secs) = delays.next() else {
+                    return Err(err);
+                };
+                tokio::time::sleep(Duration::from_secs(secs)).await;
+            }
+            // 包括旧服务端的 404 / 426，均不自动重试。
+            result => return result,
+        }
+    }
+}
+
 struct WorkerState {
     collaboration: collaboration::Collaboration,
     config_gen: u64,
     server_probe_seq: u64,
     server_probe_in_flight: bool,
     server_connected: bool,
+    client_report: Option<ClientReport>,
     next_reconnect_probe_at: Option<Instant>,
     reconnect_probe_backoff_secs: u64,
     admin_verify_seq: u64,
@@ -300,6 +336,7 @@ impl WorkerState {
             server_probe_seq: 0,
             server_probe_in_flight: false,
             server_connected: false,
+            client_report: None,
             next_reconnect_probe_at: None,
             reconnect_probe_backoff_secs: 5,
             admin_verify_seq: 0,
@@ -409,6 +446,7 @@ impl WorkerState {
         let probe_seq = self.server_probe_seq;
         let Some(client) = self.client.clone() else {
             self.server_connected = false;
+            self.client_report = None;
             self.server_probe_in_flight = false;
             self.next_reconnect_probe_at = None;
             self.emit(AppEvent::ServerStatusUpdated {
@@ -437,7 +475,11 @@ impl WorkerState {
         });
         let itx = self.internal_tx.clone();
         tokio::spawn(async move {
-            let status = match client.whoami().await {
+            let result = client.whoami().await;
+            let retryable = result
+                .as_ref()
+                .is_err_and(|e| e.is_retryable_server_error());
+            let status = match result {
                 Ok(resp) => ServerStatus {
                     connected: true,
                     checking: false,
@@ -458,6 +500,7 @@ impl WorkerState {
             let _ = itx.send(InternalMsg::ServerProbeFinished {
                 config_gen,
                 probe_seq,
+                retryable,
                 status,
             });
         });
@@ -470,13 +513,16 @@ impl WorkerState {
             self.reconnect_probe_backoff_secs.saturating_mul(2).min(60);
     }
 
+    fn needs_reconnect_probe(&self) -> bool {
+        self.lcu.connected
+            && self.is_configured()
+            && ((self.pending_self_sync && self.auto_sync) || self.lcu.logged_in().is_some())
+    }
+
     fn should_trigger_reconnect_probe(&self, now: Instant) -> bool {
-        self.pending_self_sync
+        self.needs_reconnect_probe()
             && !self.server_connected
             && !self.server_probe_in_flight
-            && self.auto_sync
-            && self.lcu.connected
-            && self.is_configured()
             && self.next_reconnect_probe_at.is_some_and(|t| now >= t)
     }
 
@@ -574,23 +620,40 @@ impl WorkerState {
     }
 
     // 只报告当前 LCU 登录账号，绝不把全名单同步、录入或房间同行者当成客户端用户。
-    fn report_current_client(&self) {
-        let (Some(client), Some(me)) = (self.client.clone(), self.lcu.summoner.as_ref()) else {
+    fn report_current_client(&mut self) {
+        let (Some(client), Some(me)) = (
+            self.client.clone(),
+            self.lcu.logged_in().filter(|_| self.server_connected),
+        ) else {
+            self.client_report = None;
             return;
-        };
-        if !self.lcu.connected || !zhenxin_core::valid_capture_account(&me.puuid) {
-            return;
-        }
-        let account = zhenxin_core::ClientAccount {
-            puuid: me.puuid.clone(),
         };
         let config_gen = self.config_gen;
+        if self
+            .client_report
+            .as_ref()
+            .is_some_and(|r| r.config_gen == config_gen && r.puuid == me.puuid)
+        {
+            return;
+        }
+        self.client_report = None;
+        let account = ClientAccount {
+            puuid: me.puuid.clone(),
+        };
         let tx = self.internal_tx.clone();
-        tokio::spawn(async move {
-            // 兼容尚未升级的服务端，标识上报失败不影响既有同步流程。
-            if client.report_client(&account).await.is_ok() {
-                let _ = tx.send(InternalMsg::RefreshRosterOnly { config_gen });
-            }
+        self.client_report = Some(ClientReport {
+            config_gen,
+            puuid: account.puuid.clone(),
+            task: tokio::spawn(async move {
+                match report_with_retry(&client, &account, &[5, 10, 20, 40, 60]).await {
+                    Ok(()) => {
+                        let _ = tx.send(InternalMsg::RefreshRosterOnly { config_gen });
+                    }
+                    Err(err) => {
+                        tracing::debug!(status = ?err.status, "客户端标识上报已停止，不影响战绩同步")
+                    }
+                }
+            }),
         });
     }
 
@@ -633,6 +696,7 @@ impl WorkerState {
 
         let summoner_res = get_current_summoner().await;
         let Ok(me) = summoner_res else {
+            self.client_report = None;
             self.lcu = LcuStatus {
                 connected: false,
                 last_error: summoner_res.err().map(|e| e.to_string()),
@@ -648,6 +712,9 @@ impl WorkerState {
             return;
         };
 
+        if prev_puuid.as_deref() != Some(me.puuid.as_str()) {
+            self.client_report = None;
+        }
         let phase = get_phase().await.unwrap_or_default();
         let platform_id = if self.lcu.platform_id.is_empty()
             || prev_puuid.as_deref() != Some(me.puuid.as_str())
@@ -683,6 +750,8 @@ impl WorkerState {
         if connected_changed || switched_account {
             if self.server_connected {
                 self.report_current_client();
+            } else if !self.server_probe_in_flight && self.needs_reconnect_probe() {
+                self.schedule_reconnect_probe(Instant::now());
             }
             self.spawn_load_friends();
         }
@@ -1440,6 +1509,7 @@ impl WorkerState {
                 let endpoint_changed = self.server_url != next_url
                     || self.token != next_token
                     || self.admin_token != next_admin;
+                self.client_report = None;
                 self.config_gen = config_gen;
                 self.admin_verified = false;
                 self.server_url = next_url;
@@ -1488,6 +1558,14 @@ impl WorkerState {
                 }
             }
             AppCommand::TestServerConnection => {
+                // 手动测试可在服务端升级后重新确认，无需切号。
+                if self
+                    .client_report
+                    .as_ref()
+                    .is_some_and(|r| r.task.is_finished())
+                {
+                    self.client_report = None;
+                }
                 self.spawn_test_server();
                 self.spawn_verify_admin();
             }
@@ -2117,6 +2195,7 @@ async fn run_loop(
                     InternalMsg::ServerProbeFinished {
                         config_gen,
                         probe_seq,
+                        retryable,
                         status,
                     } => {
                         if config_gen != state.config_gen || probe_seq != state.server_probe_seq {
@@ -2124,8 +2203,8 @@ async fn run_loop(
                         }
                         state.server_probe_in_flight = false;
                         let connected = status.connected;
-                        if connected && !state.server_connected { state.report_current_client(); }
                         state.server_connected = connected;
+                        state.report_current_client();
                         if !connected {
                             state.online_publication = None;
                             state.lobby_scoring = None;
@@ -2140,7 +2219,7 @@ async fn run_loop(
                             state.reconnect_probe_backoff_secs = 5;
                             state.sync_retry_budget = 1;
                             state.maybe_trigger_pending_self_sync();
-                        } else if state.pending_self_sync && state.auto_sync && state.lcu.connected {
+                        } else if retryable && state.needs_reconnect_probe() {
                             state.schedule_reconnect_probe(Instant::now());
                         }
                     }
@@ -2162,6 +2241,7 @@ async fn run_loop(
                                     state.pending_self_sync = true;
                                     if state.sync_retry_budget == 0 || !state.server_connected {
                                         state.server_connected = false;
+                                        state.client_report = None;
                                         if !state.server_probe_in_flight {
                                             state.schedule_reconnect_probe(Instant::now());
                                         }
@@ -3298,6 +3378,81 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn client_report_retries_transient_failures_only_and_respects_budget() {
+        const POST: &str = "POST /api/v2/client-accounts/seen HTTP/1.1";
+        let account = ClientAccount {
+            puuid: "login".into(),
+        };
+        let reply = |status| (POST, status, serde_json::Value::Null);
+        let (client, server) = http_server(vec![reply("502 Bad Gateway"), reply("200 OK")]).await;
+        report_with_retry(&client, &account, &[0]).await.unwrap();
+        server.await.unwrap();
+        for (status, code) in [("404 Not Found", 404), ("426 Upgrade Required", 426)] {
+            let (client, server) = http_server(vec![reply(status)]).await;
+            let err = report_with_retry(&client, &account, &[0])
+                .await
+                .unwrap_err();
+            assert_eq!(err.status, Some(code));
+            server.await.unwrap();
+        }
+        let (client, server) =
+            http_server(vec![reply("502 Bad Gateway"), reply("503 Unavailable")]).await;
+        let err = report_with_retry(&client, &account, &[0])
+            .await
+            .unwrap_err();
+        assert_eq!(err.status, Some(503));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn client_report_is_deduplicated_and_cancelled_on_account_config_or_connection_change() {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let (mut worker, _events, _internal) = synthetic_worker(None);
+        worker.client = Some(ServerClient::loopback(listener.local_addr().unwrap()));
+        worker.server_url = "http://localhost".into();
+        worker.token = "synthetic".into();
+        worker.auto_sync = false;
+        worker.lcu.connected = true;
+        worker.lcu.summoner = Some(SummonerSnapshot {
+            puuid: "first".into(),
+            ..Default::default()
+        });
+        let now = Instant::now();
+        worker.schedule_reconnect_probe(now);
+        assert!(worker.should_trigger_reconnect_probe(now + Duration::from_secs(5)));
+        worker.server_connected = true;
+        worker.report_current_client();
+        let handle =
+            |worker: &WorkerState| worker.client_report.as_ref().unwrap().task.abort_handle();
+        let first = handle(&worker);
+        worker.report_current_client();
+        assert_eq!(first.id(), handle(&worker).id());
+        worker.lcu.summoner.as_mut().unwrap().puuid = "second".into();
+        worker.report_current_client();
+        let second = handle(&worker);
+        assert_ne!(first.id(), second.id());
+        worker.config_gen += 1;
+        worker.report_current_client();
+        let third = handle(&worker);
+        assert_ne!(second.id(), third.id());
+        worker.server_connected = false;
+        worker.report_current_client();
+        assert!(worker.client_report.is_none());
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while ![&first, &second, &third]
+                .iter()
+                .all(|task| task.is_finished())
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("旧的上报任务应立即取消");
+    }
+
+    #[tokio::test]
     async fn insights_loopback_reports_only_the_current_account_and_encodes_filters() {
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
             .await
@@ -3329,6 +3484,7 @@ mod tests {
         }
         let (mut worker, _events, mut internal) = synthetic_worker(None);
         worker.client = Some(client.clone());
+        worker.server_connected = true;
         worker.auto_sync = false;
         worker.lcu.summoner = Some(SummonerSnapshot {
             puuid: "login".into(),
@@ -3410,7 +3566,7 @@ mod tests {
         let (mut worker, events, mut internal) = synthetic_worker(None);
         worker.client = Some(client);
         worker.spawn_enroll_task(
-            FeedbackScope::RecordDetail,
+            FeedbackScope::RecordDetail(7),
             CreatePlayerRequest {
                 display_name: "AnotherName".into(),
                 note: None,
@@ -3439,7 +3595,7 @@ mod tests {
         assert!(matches!(
             events.try_recv().unwrap(),
             AppEvent::EnrollFinished {
-                scope: FeedbackScope::RecordDetail,
+                scope: FeedbackScope::RecordDetail(7),
                 ok: true,
                 pending_review: true,
                 message,

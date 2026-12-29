@@ -6,7 +6,7 @@ use crate::{
     insights, lobby, rating_jobs, rooms, service,
 };
 use axum::{
-    extract::{DefaultBodyLimit, Path, Query, State},
+    extract::{DefaultBodyLimit, MatchedPath, Path, Query, Request, State},
     http::StatusCode,
     middleware,
     routing::{any, delete, get, patch, post, put},
@@ -92,7 +92,14 @@ pub fn router(config: Config) -> Result<Router> {
     Ok(router
         .layer(DefaultBodyLimit::max(16 * 1024 * 1024))
         .layer(CorsLayer::new())
-        .layer(TraceLayer::new_for_http())
+        // 仅记录路由模板，避免将查询中的 Riot ID 或路径中的账号写入日志。
+        .layer(TraceLayer::new_for_http().make_span_with(|req: &Request| {
+            let route = req
+                .extensions()
+                .get::<MatchedPath>()
+                .map(MatchedPath::as_str);
+            tracing::debug_span!("request", method = %req.method(), route)
+        }))
         .with_state(db))
 }
 

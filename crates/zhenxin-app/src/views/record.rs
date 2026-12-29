@@ -214,6 +214,8 @@ pub fn render_record_view(
             line.child(super::insights::matchup_line(peer, palette, density))
         } else if insights.matchups.data.is_some() {
             line.child("暂无共同计分局")
+        } else if let Some(error) = &insights.matchups.error {
+            line.child(error.clone())
         } else if insights.matchups.loading {
             line.child("正在加载…")
         } else {

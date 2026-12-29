@@ -1325,8 +1325,8 @@ impl ZhenxinApp {
 
     fn apply_feedback(&mut self, scope: FeedbackScope, ok: bool, message: String) {
         match scope {
-            FeedbackScope::RecordDetail => {
-                self.record.detail_feedback = Some((ok, message));
+            FeedbackScope::RecordDetail(req_id) => {
+                self.record.apply_detail_feedback(req_id, ok, message);
             }
             FeedbackScope::Admin => {
                 self.admin_feedback = Some((ok, message));
@@ -2665,7 +2665,7 @@ impl ZhenxinApp {
         };
         self.record.detail_feedback = None;
         self.runtime.send(AppCommand::CreatePlayer {
-            scope: FeedbackScope::RecordDetail,
+            scope: FeedbackScope::RecordDetail(self.record.detail_req_id),
             display_name,
             note: None,
             puuid: target.puuid,
@@ -2754,7 +2754,7 @@ impl Render for ZhenxinApp {
                     }
                     this.active_tab = tab;
                     if tab == NavTab::CustomMatches {
-                        this.load_custom_matches(this.insights.query.page);
+                        this.refresh_custom_matches(this.insights.query.page);
                     }
                     if tab == NavTab::Matchups {
                         this.load_matchups();
@@ -3002,7 +3002,7 @@ impl Render for ZhenxinApp {
                     &self.icon_cache,
                     &self.asset_catalog,
                     &self.roster.players,
-                    self.lcu.summoner.as_ref(),
+                    self.lcu.logged_in(),
                     can_add_member,
                     &self.enrolling_puuids,
                     &self.roster.pending_puuids,

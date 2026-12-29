@@ -363,6 +363,7 @@ pub fn render_room_view(
     if let Some(board) = board {
         root = root.child(render_board(
             insights,
+            roster,
             board,
             shared.is_some(),
             palette,
@@ -412,6 +413,7 @@ fn position_label(position: Option<&str>) -> &'static str {
 
 fn render_board(
     insights: &Insights,
+    roster: &RosterState,
     board: &TeamBoard,
     shared: bool,
     palette: Palette,
@@ -543,7 +545,9 @@ fn render_board(
                                         );
                                     with_matchup(
                                         row,
-                                        insights.peer(&m.id, m.is_roster_member),
+                                        board.accounts.get(&m.id).and_then(|puuid| {
+                                            insights.peer_for_account(roster, puuid)
+                                        }),
                                         palette,
                                         density,
                                     )

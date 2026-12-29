@@ -8,7 +8,7 @@ use crate::theme::{DensityMetrics, Palette};
 use crate::ui::badge_pill_sized;
 use crate::views::roster::{
     client_badge, delta_display, has_client, last_rated_delta, placement_text, visible_standings,
-    win_rate_text,
+    win_rate_text, CLIENT_REPORT_TIP,
 };
 use gpui::component::input::{Input, InputState};
 use gpui::component::scroll::ScrollableElement as _;
@@ -127,12 +127,7 @@ fn player_subline(
 ) -> Div {
     let seen = has_client(player, clients);
     let text = format_player_subline(player);
-    let tip = if seen {
-        "有绑定账号曾通过客户端连接本服"
-    } else {
-        "暂无客户端连接记录，不代表未安装"
-    };
-    let tooltip = format!("{tip}\n{text}");
+    let tooltip = format!("任一绑定账号上报即标记。\n{CLIENT_REPORT_TIP}\n{text}");
     div()
         .flex()
         .gap_1()
