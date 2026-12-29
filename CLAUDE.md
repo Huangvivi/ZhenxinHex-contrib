@@ -31,6 +31,7 @@ crates/zhenxin-app/         # GPUI（gpui-kit 1.1.0）Windows 桌面客户端、
 - **`zhenxin-server/src/`**：
   - `main.rs`、`config.rs`、`auth.rs`：读取环境变量，校验 `MEMBER_TOKEN`、`ADMIN_TOKEN`、`DATABASE_PATH` 与 `BIND_ADDR`，使用 `subtle::ConstantTimeEq` 校验双 Token Bearer 鉴权。
   - `db.rs`、`service.rs`、`stats.rs`、`capture.rs`：SQLite WAL 读写事务、已发布名单、战报补传与冲突处理、`RecordQuery` 分页统计。
+  - `insights.rs`：客户端自报标识、正式批次敌友胜率与全服自定义战绩筛选。
   - `scoring/`、`lobby.rs`：资格、贡献、能力重放、分组与赛前登记。
   - `rooms/{mod,state}.rs`：纯内存单进程共享房间、分队方案、候补队列和 `X-Room-Session` 会话状态机（不写入 SQLite）。
   - `publication.rs`、`rating_jobs.rs`：冻结输入、试算、差异、发布和回退。
@@ -38,6 +39,7 @@ crates/zhenxin-app/         # GPUI（gpui-kit 1.1.0）Windows 桌面客户端、
 - **`zhenxin-app/src/`**：
   - `main.rs`、`welcome.rs`、`single_instance.rs`：GPUI 根视图壳层、首次启动连接引导和单实例互斥。
   - `runtime.rs`、`runtime/collaboration.rs`：独立 OS 线程 Tokio 运行时，每 5 s 轮询 LCU、同步好友、响应录入和房间协作。
+  - `insights.rs`、`views/insights.rs`：敌友胜率与总战绩的请求状态、发布版本核对、筛选和分页视图。
   - `community.rs`、`room_session/`、`overlay/`、`postgame.rs`：共享房间状态、换边留位与补位、跟随前台 LOL 窗口的独立浮窗、赛后十人战报。
   - `updater.rs`、`updater/manifest.rs`：直连优先与代理回退更新器，支持 `ZhenxinHex-update.json` Ed25519 验签。
   - `config.rs`、`api.rs`、`admin_v2.rs`、`theme.rs`、`tray.rs`、`state.rs`：配置与离线快照、HTTP 封装、管理接口、深浅外观与 6 组强调色和双密度、Windows 系统托盘（`SW_HIDE` / `SW_SHOW`）。

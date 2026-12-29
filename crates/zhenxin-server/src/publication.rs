@@ -609,16 +609,20 @@ pub fn store(
         if let Some(p) = people.remove(id.as_str()) {
             save_subject(db, run, p, true, rating, &stats)?;
         } else {
-            let (game, seat) = history.last().ok_or(ApiError::Internal)?;
+            let (game, _) = history.last().ok_or(ApiError::Internal)?;
             let label = if id.starts_with("guest:temporary:") {
                 "单局临时访客".to_owned()
-            } else if id.strip_prefix("guest:") == Some(seat.puuid.as_str())
-                && !seat.game_name.is_empty()
-            {
-                if seat.tag_line.is_empty() {
-                    seat.game_name.clone()
+            } else if let Some((_, seat)) = history.iter().rev().find(|(_, seat)| {
+                // 最近一局可能是借号局，只采用该稳定访客本人账号的名称。
+                id.strip_prefix("guest:") == Some(seat.puuid.as_str())
+                    && !seat.game_name.trim().is_empty()
+            }) {
+                let name = seat.game_name.trim();
+                let tag = seat.tag_line.trim();
+                if tag.is_empty() {
+                    name.to_owned()
                 } else {
-                    format!("{}#{}", seat.game_name, seat.tag_line)
+                    format!("{name}#{tag}")
                 }
             } else {
                 "访客".to_owned()

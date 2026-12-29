@@ -22,7 +22,7 @@ pub(super) type Queue = Rc<RefCell<Vec<Command>>>;
 
 #[derive(PartialEq)]
 pub(super) enum Content {
-    Team(TeamBoard, bool),
+    Team(Box<TeamBoard>, bool),
     Stack(Option<OfferBoard>, Option<Box<Report>>),
 }
 
@@ -58,7 +58,7 @@ impl Render for Panel {
             .text_size(px(12.))
             .line_height(px(17.));
         match &self.content {
-            Some(Content::Team(team, folded)) => root.child(self.team(team, *folded)),
+            Some(Content::Team(team, folded)) => root.child(self.team(team.as_ref(), *folded)),
             Some(Content::Stack(offer, report)) => root
                 .children(offer.iter().map(|o| self.offer(o)))
                 .children(report.iter().map(|r| self.report(r))),

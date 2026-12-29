@@ -9,9 +9,10 @@ use serde::Serialize;
 use std::fmt;
 use std::time::Duration;
 use zhenxin_core::{
-    BalanceRequest, BalanceResponse, BindAccountRequest, CreatePlayerRequest, IngestRequest,
-    IngestResponse, KnownIdsRequest, KnownIdsResponse, LobbyRegistration, LobbyResolveRequest,
-    LobbyResolveResponse, MatchDetailResponse, PlayerProfile, PlayerRecordResponse,
+    BalanceRequest, BalanceResponse, BindAccountRequest, ClientAccount, CreatePlayerRequest,
+    CustomMatchQuery, CustomMatchesResponse, IngestRequest, IngestResponse, KnownIdsRequest,
+    KnownIdsResponse, LobbyRegistration, LobbyResolveRequest, LobbyResolveResponse,
+    MatchDetailResponse, MatchupsResponse, PlayerProfile, PlayerRecordResponse, RatingStatus,
     RegistrationRequest, RosterResponse, UpdatePlayerRequest, WhoAmIResponse,
 };
 
@@ -161,7 +162,7 @@ impl ServerClient {
                     self.base_url
                 ))
             } else {
-                ApiError::retryable_network(format!("网络请求失败: {e}"))
+                ApiError::retryable_network(format!("网络请求失败: {}", e.without_url()))
             }
         })?;
         let status = resp.status();
@@ -194,10 +195,25 @@ impl ServerClient {
             return serde_json::from_value(serde_json::Value::Null)
                 .map_err(|_| ApiError::other("房间接口缺少响应内容"));
         }
-        response
-            .json()
-            .await
-            .map_err(|err| ApiError::other(format!("解析房间响应失败: {err}")))
+        Self::read_json(response).await
+    }
+
+    // 收到成功响应头不代表响应体已收完整。读取超时或断流可以重试，完整的错误 JSON 不重试。
+    async fn read_json<T: DeserializeOwned>(response: Response) -> Result<T, ApiError> {
+        let body = response.bytes().await.map_err(|err| {
+            if err.is_timeout() {
+                ApiError::retryable_network("读取服务端响应超时")
+            } else {
+                ApiError::retryable_network(format!("读取服务端响应失败：{}", err.without_url()))
+            }
+        })?;
+        serde_json::from_slice(&body).map_err(|err| {
+            ApiError::other(format!(
+                "解析服务端响应失败：第 {} 行，第 {} 列",
+                err.line(),
+                err.column()
+            ))
+        })
     }
 
     pub(crate) async fn request_json<T: DeserializeOwned, B: Serialize>(
@@ -208,9 +224,7 @@ impl ServerClient {
         with_auth: bool,
     ) -> Result<T, ApiError> {
         let resp = self.send_raw(method, path, body, with_auth).await?;
-        resp.json::<T>()
-            .await
-            .map_err(|e| ApiError::other(format!("解析服务端响应失败: {e}")))
+        Self::read_json(resp).await
     }
 
     /// 健康检查（公开接口）。
@@ -307,6 +321,53 @@ impl ServerClient {
     /// 批量上传对局详情。
     pub async fn ingest_matches(&self, req: &IngestRequest) -> Result<IngestResponse, ApiError> {
         self.request_json(Method::POST, "/api/v2/matches/ingest", Some(req), true)
+            .await
+    }
+
+    pub async fn report_client(&self, account: &ClientAccount) -> Result<(), ApiError> {
+        self.send_raw(
+            Method::POST,
+            "/api/v2/client-accounts/seen",
+            Some(account),
+            true,
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn matchups(&self, puuid: String) -> Result<MatchupsResponse, ApiError> {
+        self.request_json(
+            Method::POST,
+            "/api/v2/matchups",
+            Some(&ClientAccount { puuid }),
+            true,
+        )
+        .await
+    }
+
+    pub async fn custom_matches(
+        &self,
+        query: &CustomMatchQuery,
+    ) -> Result<CustomMatchesResponse, ApiError> {
+        let mut path = format!(
+            "/api/v2/matches/custom?page={}&keyword={}",
+            query.page,
+            urlencoding::encode(&query.keyword)
+        );
+        if let Some(status) = query.status {
+            path.push_str(match status {
+                RatingStatus::Rated => "&status=rated",
+                RatingStatus::Archived => "&status=archived",
+                RatingStatus::Review => "&status=review",
+            });
+        }
+        if let Some(since) = query.since_ms {
+            path.push_str(&format!("&sinceMs={since}"));
+        }
+        if let Some(size) = query.page_size {
+            path.push_str(&format!("&pageSize={size}"));
+        }
+        self.request_json::<_, ()>(Method::GET, &path, None, true)
             .await
     }
 

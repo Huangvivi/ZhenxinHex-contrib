@@ -22,8 +22,8 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc as tokio_mpsc;
 use tokio::time::{interval, MissedTickBehavior};
 use zhenxin_core::{
-    AuthRole, BindAccountRequest, CreatePlayerRequest, IngestRequest, IngestResponse,
-    KnownIdsRequest, LobbyMemberQuery, LobbyRegistration, LobbyResolveRequest,
+    AuthRole, BindAccountRequest, ClientAccount, CreatePlayerRequest, IngestRequest,
+    IngestResponse, KnownIdsRequest, LobbyMemberQuery, LobbyRegistration, LobbyResolveRequest,
     LobbyResolveResponse, MatchIngestPayload, RosterResponse, UpdatePlayerRequest,
 };
 use zhenxin_lcu::{
@@ -143,6 +143,11 @@ enum SyncKind {
     Roster,
 }
 
+enum ProbeMode {
+    ShowProgress,
+    Silent,
+}
+
 enum InternalMsg {
     RoomUpdate(u64, crate::community::RoomUpdate),
     Report(u64, Box<zhenxin_core::MatchDetailResponse>),
@@ -177,9 +182,16 @@ enum InternalMsg {
         id: String,
         result: Result<Option<LobbyRegistration>, String>,
     },
+    ClientReportFinished {
+        config_gen: u64,
+        puuid: String,
+        task_id: tokio::task::Id,
+        result: Result<(), ApiError>,
+    },
     ServerProbeFinished {
         config_gen: u64,
         probe_seq: u64,
+        retryable: bool,
         status: ServerStatus,
     },
     SyncFinished {
@@ -227,12 +239,47 @@ enum InternalMsg {
     },
 }
 
+// 同一配置和登录账号只允许一个上报任务。成功或永久失败后保留任务去重，
+// 瞬时错误耗尽后释放槽位；切号、切服或断线时取消旧任务。
+struct ClientReport {
+    config_gen: u64,
+    puuid: String,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for ClientReport {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+async fn report_with_retry(
+    client: &ServerClient,
+    account: &ClientAccount,
+    delays: &[u64],
+) -> Result<(), ApiError> {
+    let mut delays = delays.iter();
+    loop {
+        match client.report_client(account).await {
+            Err(err) if err.is_retryable_server_error() => {
+                let Some(&secs) = delays.next() else {
+                    return Err(err);
+                };
+                tokio::time::sleep(Duration::from_secs(secs)).await;
+            }
+            // 包括旧服务端的 404 / 426，均不自动重试。
+            result => return result,
+        }
+    }
+}
+
 struct WorkerState {
     collaboration: collaboration::Collaboration,
     config_gen: u64,
     server_probe_seq: u64,
     server_probe_in_flight: bool,
     server_connected: bool,
+    client_report: Option<ClientReport>,
     next_reconnect_probe_at: Option<Instant>,
     reconnect_probe_backoff_secs: u64,
     admin_verify_seq: u64,
@@ -300,6 +347,7 @@ impl WorkerState {
             server_probe_seq: 0,
             server_probe_in_flight: false,
             server_connected: false,
+            client_report: None,
             next_reconnect_probe_at: None,
             reconnect_probe_backoff_secs: 5,
             admin_verify_seq: 0,
@@ -403,12 +451,13 @@ impl WorkerState {
         }
     }
 
-    fn spawn_test_server(&mut self) {
+    fn spawn_server_probe(&mut self, mode: ProbeMode) {
         let config_gen = self.config_gen;
         self.server_probe_seq = self.server_probe_seq.wrapping_add(1).max(1);
         let probe_seq = self.server_probe_seq;
         let Some(client) = self.client.clone() else {
             self.server_connected = false;
+            self.client_report = None;
             self.server_probe_in_flight = false;
             self.next_reconnect_probe_at = None;
             self.emit(AppEvent::ServerStatusUpdated {
@@ -426,18 +475,25 @@ impl WorkerState {
         };
         self.server_probe_in_flight = true;
         self.next_reconnect_probe_at = None;
-        self.emit(AppEvent::ServerStatusUpdated {
-            config_gen,
-            probe_seq,
-            status: ServerStatus {
-                connected: self.server_connected,
-                checking: true,
-                ..ServerStatus::default()
-            },
-        });
+        // 后台探活只发送最终结果，避免将界面已确认的角色和版本短暂覆盖为空。
+        if matches!(mode, ProbeMode::ShowProgress) {
+            self.emit(AppEvent::ServerStatusUpdated {
+                config_gen,
+                probe_seq,
+                status: ServerStatus {
+                    connected: self.server_connected,
+                    checking: true,
+                    ..ServerStatus::default()
+                },
+            });
+        }
         let itx = self.internal_tx.clone();
         tokio::spawn(async move {
-            let status = match client.whoami().await {
+            let result = client.whoami().await;
+            let retryable = result
+                .as_ref()
+                .is_err_and(|e| e.is_retryable_server_error());
+            let status = match result {
                 Ok(resp) => ServerStatus {
                     connected: true,
                     checking: false,
@@ -458,9 +514,43 @@ impl WorkerState {
             let _ = itx.send(InternalMsg::ServerProbeFinished {
                 config_gen,
                 probe_seq,
+                retryable,
                 status,
             });
         });
+    }
+
+    fn on_server_probe_finished(
+        &mut self,
+        config_gen: u64,
+        probe_seq: u64,
+        retryable: bool,
+        status: ServerStatus,
+    ) {
+        if config_gen != self.config_gen || probe_seq != self.server_probe_seq {
+            return;
+        }
+        self.server_probe_in_flight = false;
+        let connected = status.connected;
+        self.server_connected = connected;
+        self.report_current_client();
+        if !connected {
+            self.online_publication = None;
+            self.lobby_scoring = None;
+        }
+        self.emit(AppEvent::ServerStatusUpdated {
+            config_gen,
+            probe_seq,
+            status,
+        });
+        if connected {
+            self.next_reconnect_probe_at = None;
+            self.reconnect_probe_backoff_secs = 5;
+            self.sync_retry_budget = 1;
+            self.maybe_trigger_pending_self_sync();
+        } else if retryable && self.needs_reconnect_probe() {
+            self.schedule_reconnect_probe(Instant::now());
+        }
     }
 
     fn schedule_reconnect_probe(&mut self, now: Instant) {
@@ -470,20 +560,23 @@ impl WorkerState {
             self.reconnect_probe_backoff_secs.saturating_mul(2).min(60);
     }
 
+    fn needs_reconnect_probe(&self) -> bool {
+        self.lcu.connected
+            && self.is_configured()
+            && ((self.pending_self_sync && self.auto_sync) || self.lcu.logged_in().is_some())
+    }
+
     fn should_trigger_reconnect_probe(&self, now: Instant) -> bool {
-        self.pending_self_sync
+        self.needs_reconnect_probe()
             && !self.server_connected
             && !self.server_probe_in_flight
-            && self.auto_sync
-            && self.lcu.connected
-            && self.is_configured()
             && self.next_reconnect_probe_at.is_some_and(|t| now >= t)
     }
 
     fn maybe_schedule_reconnect_probe(&mut self, now: Instant) {
         if self.should_trigger_reconnect_probe(now) {
             self.next_reconnect_probe_at = None;
-            self.spawn_test_server();
+            self.spawn_server_probe(ProbeMode::Silent);
         }
     }
 
@@ -573,6 +666,80 @@ impl WorkerState {
         });
     }
 
+    // 只报告当前 LCU 登录账号，绝不把全名单同步、录入或房间同行者当成客户端用户。
+    fn report_current_client(&mut self) {
+        self.start_client_report(&[5, 10, 20, 40, 60]);
+    }
+
+    fn start_client_report(&mut self, delays: &'static [u64]) {
+        let (Some(client), Some(me)) = (
+            self.client.clone(),
+            self.lcu.logged_in().filter(|_| self.server_connected),
+        ) else {
+            self.client_report = None;
+            return;
+        };
+        let config_gen = self.config_gen;
+        if self
+            .client_report
+            .as_ref()
+            .is_some_and(|r| r.config_gen == config_gen && r.puuid == me.puuid)
+        {
+            return;
+        }
+        self.client_report = None;
+        let account = ClientAccount {
+            puuid: me.puuid.clone(),
+        };
+        let tx = self.internal_tx.clone();
+        self.client_report = Some(ClientReport {
+            config_gen,
+            puuid: account.puuid.clone(),
+            task: tokio::spawn(async move {
+                let result = report_with_retry(&client, &account, delays).await;
+                let _ = tx.send(InternalMsg::ClientReportFinished {
+                    config_gen,
+                    puuid: account.puuid,
+                    task_id: tokio::task::id(),
+                    result,
+                });
+            }),
+        });
+    }
+
+    fn on_client_report_finished(
+        &mut self,
+        config_gen: u64,
+        puuid: &str,
+        task_id: tokio::task::Id,
+        result: Result<(), ApiError>,
+    ) {
+        // 同一账号断开再登录时，队列里可能还有上一次任务的结果。
+        if config_gen != self.config_gen
+            || !self.client_report.as_ref().is_some_and(|report| {
+                report.config_gen == config_gen
+                    && report.puuid == puuid
+                    && report.task.id() == task_id
+            })
+        {
+            return;
+        }
+        match result {
+            Ok(()) => self.spawn_refresh_roster(),
+            Err(err) if err.is_retryable_server_error() => {
+                self.client_report = None;
+                // 一轮退避已耗尽。用 whoami 确认连接；失败则沿用重连退避，
+                // 成功才开始新一轮上报，不依赖战绩自动同步。
+                if !self.server_probe_in_flight && self.needs_reconnect_probe() {
+                    self.spawn_server_probe(ProbeMode::Silent);
+                }
+            }
+            Err(err) => {
+                tracing::debug!(status = ?err.status, "客户端标识上报已停止，不影响战绩同步")
+            }
+        }
+    }
+
     fn spawn_refresh_roster(&mut self) {
         self.roster_req_id = self.roster_req_id.wrapping_add(1);
         let req_id = self.roster_req_id;
@@ -612,6 +779,7 @@ impl WorkerState {
 
         let summoner_res = get_current_summoner().await;
         let Ok(me) = summoner_res else {
+            self.client_report = None;
             self.lcu = LcuStatus {
                 connected: false,
                 last_error: summoner_res.err().map(|e| e.to_string()),
@@ -627,6 +795,9 @@ impl WorkerState {
             return;
         };
 
+        if prev_puuid.as_deref() != Some(me.puuid.as_str()) {
+            self.client_report = None;
+        }
         let phase = get_phase().await.unwrap_or_default();
         let platform_id = if self.lcu.platform_id.is_empty()
             || prev_puuid.as_deref() != Some(me.puuid.as_str())
@@ -660,6 +831,11 @@ impl WorkerState {
         }
 
         if connected_changed || switched_account {
+            if self.server_connected {
+                self.report_current_client();
+            } else if !self.server_probe_in_flight && self.needs_reconnect_probe() {
+                self.schedule_reconnect_probe(Instant::now());
+            }
             self.spawn_load_friends();
         }
         if connected_changed {
@@ -999,6 +1175,38 @@ impl WorkerState {
             });
             self.spawn_refresh_roster();
         }
+    }
+
+    fn on_sync_finished(
+        &mut self,
+        config_gen: u64,
+        kind: SyncKind,
+        should_refresh_roster: bool,
+        ok: bool,
+        is_server_conn_err: bool,
+    ) {
+        self.sync_busy = false;
+        if config_gen == self.config_gen {
+            if kind == SyncKind::SelfOnly {
+                if ok {
+                    // 手动同步也可能在离线期间成功。只结束战绩重试，探活计时由 whoami 管理。
+                    self.pending_self_sync = false;
+                } else if is_server_conn_err {
+                    self.pending_self_sync = true;
+                    if self.sync_retry_budget == 0 || !self.server_connected {
+                        self.server_connected = false;
+                        self.client_report = None;
+                        if !self.server_probe_in_flight {
+                            self.schedule_reconnect_probe(Instant::now());
+                        }
+                    }
+                }
+            }
+            if should_refresh_roster {
+                self.spawn_refresh_roster();
+            }
+        }
+        self.maybe_trigger_pending_self_sync();
     }
 
     fn spawn_sync_self(&mut self) {
@@ -1416,6 +1624,7 @@ impl WorkerState {
                 let endpoint_changed = self.server_url != next_url
                     || self.token != next_token
                     || self.admin_token != next_admin;
+                self.client_report = None;
                 self.config_gen = config_gen;
                 self.admin_verified = false;
                 self.server_url = next_url;
@@ -1447,7 +1656,7 @@ impl WorkerState {
                 self.client = build_client(&self.server_url, effective_token);
                 self.admin_client = build_client(&self.server_url, &self.admin_token);
                 self.update_collaboration();
-                self.spawn_test_server();
+                self.spawn_server_probe(ProbeMode::ShowProgress);
                 self.spawn_verify_admin();
                 self.spawn_refresh_roster();
             }
@@ -1464,7 +1673,15 @@ impl WorkerState {
                 }
             }
             AppCommand::TestServerConnection => {
-                self.spawn_test_server();
+                // 手动测试可在服务端升级后重新确认，无需切号。
+                if self
+                    .client_report
+                    .as_ref()
+                    .is_some_and(|r| r.task.is_finished())
+                {
+                    self.client_report = None;
+                }
+                self.spawn_server_probe(ProbeMode::ShowProgress);
                 self.spawn_verify_admin();
             }
             AppCommand::VerifyAdminKey => self.spawn_verify_admin(),
@@ -1472,6 +1689,50 @@ impl WorkerState {
             AppCommand::SyncSelfMatches => self.spawn_sync_self(),
             AppCommand::SyncRosterMatches => self.spawn_sync_roster(),
             AppCommand::LoadFriends => self.spawn_load_friends(),
+            AppCommand::LoadMatchups {
+                config_gen,
+                req_id,
+                puuid,
+            } => {
+                if config_gen != self.config_gen {
+                    return;
+                }
+                let client = self.client.clone();
+                let tx = self.event_tx.clone();
+                tokio::spawn(async move {
+                    let result = match client {
+                        Some(c) => c.matchups(puuid).await,
+                        None => Err(ApiError::other("请先连接服务端")),
+                    };
+                    let _ = tx.send(AppEvent::MatchupsLoaded {
+                        config_gen,
+                        req_id,
+                        result,
+                    });
+                });
+            }
+            AppCommand::LoadCustomMatches {
+                config_gen,
+                req_id,
+                query,
+            } => {
+                if config_gen != self.config_gen {
+                    return;
+                }
+                let client = self.client.clone();
+                let tx = self.event_tx.clone();
+                tokio::spawn(async move {
+                    let result = match client {
+                        Some(c) => c.custom_matches(&query).await,
+                        None => Err(ApiError::other("请先连接服务端")),
+                    };
+                    let _ = tx.send(AppEvent::CustomMatchesLoaded {
+                        config_gen,
+                        req_id,
+                        result,
+                    });
+                });
+            }
             AppCommand::LoadPlayerRecord {
                 config_gen,
                 req_id,
@@ -1928,7 +2189,7 @@ async fn run_loop(
     let mut state = WorkerState::new(initial_cfg, cached_roster, event_tx, internal_tx);
 
     state.spawn_load_asset_catalog();
-    state.spawn_test_server();
+    state.spawn_server_probe(ProbeMode::ShowProgress);
     state.spawn_verify_admin();
     state.spawn_refresh_roster();
     if state.auto_check_update {
@@ -2046,34 +2307,11 @@ async fn run_loop(
                             state.on_registration_status_fetched(generation, id, result);
                         }
                     }
-                    InternalMsg::ServerProbeFinished {
-                        config_gen,
-                        probe_seq,
-                        status,
-                    } => {
-                        if config_gen != state.config_gen || probe_seq != state.server_probe_seq {
-                            continue;
-                        }
-                        state.server_probe_in_flight = false;
-                        let connected = status.connected;
-                        state.server_connected = connected;
-                        if !connected {
-                            state.online_publication = None;
-                            state.lobby_scoring = None;
-                        }
-                        state.emit(AppEvent::ServerStatusUpdated {
-                            config_gen,
-                            probe_seq,
-                            status,
-                        });
-                        if connected {
-                            state.next_reconnect_probe_at = None;
-                            state.reconnect_probe_backoff_secs = 5;
-                            state.sync_retry_budget = 1;
-                            state.maybe_trigger_pending_self_sync();
-                        } else if state.pending_self_sync && state.auto_sync && state.lcu.connected {
-                            state.schedule_reconnect_probe(Instant::now());
-                        }
+                    InternalMsg::ClientReportFinished { config_gen, puuid, task_id, result } => {
+                        state.on_client_report_finished(config_gen, &puuid, task_id, result);
+                    }
+                    InternalMsg::ServerProbeFinished { config_gen, probe_seq, retryable, status } => {
+                        state.on_server_probe_finished(config_gen, probe_seq, retryable, status);
                     }
                     InternalMsg::SyncFinished {
                         config_gen,
@@ -2081,30 +2319,7 @@ async fn run_loop(
                         should_refresh_roster,
                         ok,
                         is_server_conn_err,
-                    } => {
-                        state.sync_busy = false;
-                        if config_gen == state.config_gen {
-                            if kind == SyncKind::SelfOnly {
-                                if ok {
-                                    state.pending_self_sync = false;
-                                    state.next_reconnect_probe_at = None;
-                                    state.reconnect_probe_backoff_secs = 5;
-                                } else if is_server_conn_err {
-                                    state.pending_self_sync = true;
-                                    if state.sync_retry_budget == 0 || !state.server_connected {
-                                        state.server_connected = false;
-                                        if !state.server_probe_in_flight {
-                                            state.schedule_reconnect_probe(Instant::now());
-                                        }
-                                    }
-                                }
-                            }
-                            if should_refresh_roster {
-                                state.spawn_refresh_roster();
-                            }
-                        }
-                        state.maybe_trigger_pending_self_sync();
-                    }
+                    } => state.on_sync_finished(config_gen, kind, should_refresh_roster, ok, is_server_conn_err),
                     InternalMsg::UpdateCheckFinished {
                         task_id,
                         mirror_gen,
@@ -2689,12 +2904,29 @@ mod tests {
     async fn http_server(
         replies: Vec<(&'static str, &'static str, serde_json::Value)>,
     ) -> (ServerClient, tokio::task::JoinHandle<()>) {
+        wire_server(
+            replies
+                .into_iter()
+                .map(|(expected, status, data)| (expected, http_reply(status, data)))
+                .collect(),
+        )
+        .await
+    }
+
+    fn http_reply(status: &str, data: serde_json::Value) -> String {
+        let body = data.to_string();
+        format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+    }
+
+    async fn wire_server(
+        replies: Vec<(&'static str, String)>,
+    ) -> (ServerClient, tokio::task::JoinHandle<()>) {
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
             .await
             .unwrap();
         let client = ServerClient::loopback(listener.local_addr().unwrap());
         let task = tokio::spawn(async move {
-            for (expected, status, data) in replies {
+            for (expected, response) in replies {
                 let (stream, _) = listener.accept().await.unwrap();
                 let mut stream = BufReader::new(stream);
                 let mut line = String::new();
@@ -2714,11 +2946,6 @@ mod tests {
                     }
                 }
                 stream.read_exact(&mut vec![0; len]).await.unwrap();
-                let body = data.to_string();
-                let response = format!(
-                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len(),
-                );
                 stream
                     .get_mut()
                     .write_all(response.as_bytes())
@@ -3228,6 +3455,379 @@ mod tests {
         assert_eq!(state.reconnect_probe_backoff_secs, 5);
     }
 
+    fn reporting_worker(
+        client: ServerClient,
+    ) -> (WorkerState, tokio_mpsc::UnboundedReceiver<InternalMsg>) {
+        let (mut worker, _events, internal) = synthetic_worker(None);
+        worker.client = Some(client);
+        worker.server_url = "http://localhost".into();
+        worker.token = "synthetic".into();
+        worker.server_connected = true;
+        worker.auto_sync = false;
+        worker.lcu.connected = true;
+        worker.lcu.summoner = Some(SummonerSnapshot {
+            puuid: "login".into(),
+            ..Default::default()
+        });
+        (worker, internal)
+    }
+
+    async fn next_message(
+        internal: &mut tokio_mpsc::UnboundedReceiver<InternalMsg>,
+    ) -> InternalMsg {
+        tokio::time::timeout(Duration::from_secs(5), internal.recv())
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    async fn finish_report(
+        worker: &mut WorkerState,
+        internal: &mut tokio_mpsc::UnboundedReceiver<InternalMsg>,
+    ) -> Result<(), ApiError> {
+        let InternalMsg::ClientReportFinished {
+            config_gen,
+            puuid,
+            task_id,
+            result,
+        } = next_message(internal).await
+        else {
+            panic!("应收到上报结果")
+        };
+        worker.on_client_report_finished(config_gen, &puuid, task_id, result.clone());
+        result
+    }
+
+    #[tokio::test]
+    async fn client_report_retries_transient_failures_only_and_respects_budget() {
+        const POST: &str = "POST /api/v2/client-accounts/seen HTTP/1.1";
+        let account = ClientAccount {
+            puuid: "login".into(),
+        };
+        let reply = |status| (POST, status, serde_json::Value::Null);
+        let (client, server) = http_server(vec![reply("502 Bad Gateway"), reply("200 OK")]).await;
+        report_with_retry(&client, &account, &[0]).await.unwrap();
+        server.await.unwrap();
+        for (status, code) in [("404 Not Found", 404), ("426 Upgrade Required", 426)] {
+            let (client, server) = http_server(vec![reply(status)]).await;
+            let (mut worker, mut internal) = reporting_worker(client);
+            worker.start_client_report(&[0]);
+            let task = worker.client_report.as_ref().unwrap().task.id();
+            let err = finish_report(&mut worker, &mut internal).await.unwrap_err();
+            assert_eq!(err.status, Some(code));
+            worker.report_current_client();
+            assert_eq!(worker.client_report.as_ref().unwrap().task.id(), task);
+            assert!(!worker.server_probe_in_flight && worker.next_reconnect_probe_at.is_none());
+            server.await.unwrap();
+        }
+        let (client, server) =
+            http_server(vec![reply("502 Bad Gateway"), reply("503 Unavailable")]).await;
+        let err = report_with_retry(&client, &account, &[0])
+            .await
+            .unwrap_err();
+        assert_eq!(err.status, Some(503));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn client_report_recovers_after_exhaustion_without_auto_sync() {
+        const POST: &str = "POST /api/v2/client-accounts/seen HTTP/1.1";
+        const PROBE: &str = "GET /api/v2/auth/whoami HTTP/1.1";
+        let mut replies = vec![(POST, "502 Bad Gateway", serde_json::Value::Null); 6];
+        replies.extend([
+            (PROBE, "502 Bad Gateway", serde_json::Value::Null),
+            (PROBE, "200 OK", serde_json::json!({
+                "role":"member", "version":"0.4.1", "config": zhenxin_core::ScoringConfig::default()
+            })),
+            (POST, "200 OK", serde_json::Value::Null),
+            ("GET /api/v2/roster HTTP/1.1", "200 OK", serde_json::to_value(synthetic_roster(1)).unwrap()),
+        ]);
+        let (client, server) = http_server(replies).await;
+        let (mut worker, mut internal) = reporting_worker(client);
+        worker.start_client_report(&[0; 5]);
+        let err = finish_report(&mut worker, &mut internal).await.unwrap_err();
+        assert_eq!(err.status, Some(502));
+        assert!(worker.client_report.is_none() && worker.server_probe_in_flight);
+
+        // 首次探活失败，按原重连退避再次探活；保持登录，不触发手动操作。
+        for connected in [false, true] {
+            let InternalMsg::ServerProbeFinished {
+                config_gen,
+                probe_seq,
+                retryable,
+                status,
+            } = next_message(&mut internal).await
+            else {
+                panic!("应收到探活结果")
+            };
+            assert_eq!(status.connected, connected);
+            worker.on_server_probe_finished(config_gen, probe_seq, retryable, status);
+            if !connected {
+                let deadline = worker.next_reconnect_probe_at.unwrap();
+                let backoff = worker.reconnect_probe_backoff_secs;
+                // 用户在失败探活与下一次探活之间手动同步本人战绩，不能取消上报恢复。
+                worker.sync_busy = true;
+                worker.on_sync_finished(worker.config_gen, SyncKind::SelfOnly, false, true, false);
+                assert!(!worker.sync_busy && !worker.pending_self_sync);
+                assert_eq!(worker.next_reconnect_probe_at, Some(deadline));
+                assert_eq!(worker.reconnect_probe_backoff_secs, backoff);
+                worker.maybe_schedule_reconnect_probe(deadline);
+            }
+        }
+        let task = worker.client_report.as_ref().unwrap().task.id();
+        finish_report(&mut worker, &mut internal).await.unwrap();
+        worker.report_current_client();
+        assert_eq!(worker.client_report.as_ref().unwrap().task.id(), task);
+        assert!(matches!(
+            next_message(&mut internal).await,
+            InternalMsg::RosterFetched { result: Ok(_), .. }
+        ));
+        assert!(!worker.sync_busy && worker.server_connected);
+        server.await.unwrap();
+    }
+
+    const TRUNCATED: &str = "HTTP/1.1 200 OK\r\nContent-Length: 99\r\nConnection: close\r\n\r\n{";
+
+    #[tokio::test]
+    async fn truncated_probe_retries_silently_and_resumes_reporting() {
+        const PROBE: &str = "GET /api/v2/auth/whoami HTTP/1.1";
+        const POST: &str = "POST /api/v2/client-accounts/seen HTTP/1.1";
+        let (client, server) = wire_server(vec![
+            (POST, http_reply("429 Too Many Requests", serde_json::Value::Null)),
+            (PROBE, TRUNCATED.into()),
+            (PROBE, http_reply("200 OK", serde_json::json!({
+                "role":"member", "version":"0.4.1", "config":zhenxin_core::ScoringConfig::default()
+            }))),
+            (POST, http_reply("200 OK", serde_json::Value::Null)),
+            ("GET /api/v2/roster HTTP/1.1", http_reply("200 OK", serde_json::to_value(synthetic_roster(1)).unwrap())),
+        ]).await;
+        let (mut worker, mut internal) = reporting_worker(client);
+        let (tx, events) = mpsc::channel();
+        worker.event_tx = tx;
+        worker.start_client_report(&[]);
+        assert_eq!(
+            finish_report(&mut worker, &mut internal)
+                .await
+                .unwrap_err()
+                .status,
+            Some(429)
+        );
+        for connected in [false, true] {
+            let InternalMsg::ServerProbeFinished {
+                config_gen,
+                probe_seq,
+                retryable,
+                status,
+            } = next_message(&mut internal).await
+            else {
+                panic!("应收到探活结果")
+            };
+            assert_eq!(status.connected, connected);
+            assert_eq!(retryable, !connected);
+            assert!(events.try_recv().is_err(), "静默探活不应先清空角色与版本");
+            worker.on_server_probe_finished(config_gen, probe_seq, retryable, status);
+            let AppEvent::ServerStatusUpdated { status, .. } = events.try_recv().unwrap() else {
+                panic!("应通知最终探活结果")
+            };
+            assert!(!status.checking);
+            if connected {
+                assert_eq!(status.role, Some(zhenxin_core::AuthRole::Member));
+                assert_eq!(status.version.as_deref(), Some("0.4.1"));
+            } else {
+                worker.maybe_schedule_reconnect_probe(worker.next_reconnect_probe_at.unwrap());
+            }
+        }
+        finish_report(&mut worker, &mut internal).await.unwrap();
+        assert!(matches!(
+            next_message(&mut internal).await,
+            InternalMsg::RosterFetched { result: Ok(_), .. }
+        ));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn only_transport_failures_retry_not_complete_invalid_json() {
+        const ROOM: &str = "GET /api/v2/rooms HTTP/1.1";
+        let invalid = "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\n{";
+        let (client, server) = wire_server(vec![
+            ("GET /api/v2/auth/whoami HTTP/1.1", invalid.into()),
+            (ROOM, TRUNCATED.into()),
+            (ROOM, invalid.into()),
+        ])
+        .await;
+        assert!(!client
+            .whoami()
+            .await
+            .unwrap_err()
+            .is_retryable_server_error());
+        for retryable in [true, false] {
+            let err = client
+                .room_request::<serde_json::Value, ()>(
+                    reqwest::Method::GET,
+                    "/api/v2/rooms",
+                    None,
+                    "synthetic",
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(err.is_retryable_server_error(), retryable);
+        }
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn matchups_worker_preserves_legacy_snapshot_error_code() {
+        let (client, server) = http_server(vec![(
+            "POST /api/v2/matchups HTTP/1.1",
+            "400 Bad Request",
+            serde_json::json!({"error":"需先发布 V2", "code":"LEGACY_SNAPSHOT_UNSUPPORTED"}),
+        )])
+        .await;
+        let (mut worker, events, _) = synthetic_worker(None);
+        worker.client = Some(client);
+        worker.handle_command(AppCommand::LoadMatchups {
+            config_gen: worker.config_gen,
+            req_id: 1,
+            puuid: "login".into(),
+        });
+        let event =
+            tokio::task::spawn_blocking(move || events.recv_timeout(Duration::from_secs(5)))
+                .await
+                .unwrap()
+                .unwrap();
+        let AppEvent::MatchupsLoaded {
+            result: Err(err), ..
+        } = event
+        else {
+            panic!("应返回结构化的 V1 快照错误");
+        };
+        assert_eq!(err.status, Some(400));
+        assert_eq!(
+            err.code.as_deref(),
+            Some(zhenxin_core::LEGACY_SNAPSHOT_UNSUPPORTED)
+        );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn client_report_is_deduplicated_and_cancelled_on_account_config_or_connection_change() {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let (mut worker, _internal) =
+            reporting_worker(ServerClient::loopback(listener.local_addr().unwrap()));
+        worker.server_connected = false;
+        let now = Instant::now();
+        worker.schedule_reconnect_probe(now);
+        assert!(worker.should_trigger_reconnect_probe(now + Duration::from_secs(5)));
+        worker.server_connected = true;
+        worker.report_current_client();
+        let handle =
+            |worker: &WorkerState| worker.client_report.as_ref().unwrap().task.abort_handle();
+        let first = handle(&worker);
+        worker.report_current_client();
+        assert_eq!(first.id(), handle(&worker).id());
+        worker.lcu.summoner.as_mut().unwrap().puuid = "second".into();
+        worker.report_current_client();
+        let second = handle(&worker);
+        assert_ne!(first.id(), second.id());
+        worker.config_gen += 1;
+        worker.report_current_client();
+        let third = handle(&worker);
+        assert_ne!(second.id(), third.id());
+        worker.on_client_report_finished(
+            worker.config_gen,
+            "second",
+            second.id(),
+            Err(ApiError::retryable_network("过期任务")),
+        );
+        assert_eq!(handle(&worker).id(), third.id());
+        assert!(!worker.server_probe_in_flight);
+        worker.server_connected = false;
+        worker.report_current_client();
+        assert!(worker.client_report.is_none());
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while ![&first, &second, &third]
+                .iter()
+                .all(|task| task.is_finished())
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("旧的上报任务应立即取消");
+    }
+
+    #[tokio::test]
+    async fn insights_loopback_reports_only_the_current_account_and_encodes_filters() {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router = zhenxin_server::router(zhenxin_server::Config {
+            database_path: ":memory:".into(),
+            bind_addr: addr,
+            member_token: "synthetic-test-token".into(),
+            admin_token: "synthetic-admin".into(),
+        })
+        .unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+        let client = ServerClient::loopback(addr);
+        for id in ["login", "other"] {
+            client
+                .create_player(&CreatePlayerRequest {
+                    puuid: id.into(),
+                    platform_id: "CN".into(),
+                    game_name: id.into(),
+                    tag_line: "1".into(),
+                    display_name: id.into(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+        }
+        let (mut worker, _events, mut internal) = synthetic_worker(None);
+        worker.client = Some(client.clone());
+        worker.server_connected = true;
+        worker.auto_sync = false;
+        worker.lcu.summoner = Some(SummonerSnapshot {
+            puuid: "login".into(),
+            ..Default::default()
+        });
+        worker.report_current_client();
+        assert!(client.get_roster().await.unwrap().client_puuids.is_empty());
+        worker.lcu.connected = true;
+        worker.report_current_client();
+        let msg = tokio::time::timeout(Duration::from_secs(3), internal.recv())
+            .await
+            .unwrap();
+        assert!(
+            matches!(msg, Some(InternalMsg::ClientReportFinished { puuid, result: Ok(()), .. }) if puuid == "login")
+        );
+        let roster = client.get_roster().await.unwrap();
+        assert_eq!(roster.client_puuids, ["login"]);
+        let peers = client.matchups("login".into()).await.unwrap();
+        assert_eq!(peers.run_id, roster.run_id);
+        assert!(peers.players.is_empty());
+        let history = client
+            .custom_matches(&zhenxin_core::CustomMatchQuery {
+                page: 2,
+                page_size: Some(5),
+                status: Some(zhenxin_core::RatingStatus::Review),
+                keyword: "名字#1 &page=9".into(),
+                since_ms: Some(10),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            (history.page, history.page_size, history.total_matches),
+            (2, 5, 0)
+        );
+        server.abort();
+    }
+
     #[tokio::test]
     async fn get_player_record_sends_rated_only_flag() {
         let (client, server) = json_server(vec![
@@ -3274,7 +3874,7 @@ mod tests {
         let (mut worker, events, mut internal) = synthetic_worker(None);
         worker.client = Some(client);
         worker.spawn_enroll_task(
-            FeedbackScope::RecordDetail,
+            FeedbackScope::RecordDetail(7),
             CreatePlayerRequest {
                 display_name: "AnotherName".into(),
                 note: None,
@@ -3303,7 +3903,7 @@ mod tests {
         assert!(matches!(
             events.try_recv().unwrap(),
             AppEvent::EnrollFinished {
-                scope: FeedbackScope::RecordDetail,
+                scope: FeedbackScope::RecordDetail(7),
                 ok: true,
                 pending_review: true,
                 message,

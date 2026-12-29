@@ -137,7 +137,12 @@ impl State {
         }
         self.team
             .sync(cx, now, plan.team, input.palette, &self.queue, || {
-                input.team.map(|t| Content::Team(t.clone(), plan.folded))
+                input.team.map(|t| {
+                    Content::Team(
+                        Box::new(input.insights.overlay_board(input.roster, t)),
+                        plan.folded,
+                    )
+                })
             });
         self.stack
             .sync(cx, now, plan.stack, input.palette, &self.queue, || {

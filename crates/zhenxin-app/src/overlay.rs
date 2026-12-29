@@ -17,6 +17,8 @@ mod windows;
 #[cfg_attr(not(windows), allow(dead_code))]
 pub struct OverlayInput<'a> {
     pub team: Option<&'a TeamBoard>,
+    pub roster: &'a crate::state::RosterState,
+    pub insights: &'a crate::insights::Insights,
     pub report: Option<&'a MatchDetailResponse>,
     pub offer: Option<&'a OfferBoard>,
     pub me: &'a str,

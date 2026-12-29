@@ -2,6 +2,7 @@
 
 pub mod admin;
 pub(crate) mod honors;
+pub(crate) mod insights;
 pub mod match_detail;
 pub mod record;
 pub mod room;

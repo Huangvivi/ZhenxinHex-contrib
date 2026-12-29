@@ -41,6 +41,7 @@ pub fn render_dock(
     width: f32,
     active_tab: DockTab,
     room: &RoomViewState,
+    insights: &crate::insights::Insights,
     roster_players: &[PlayerProfile],
     friends: &[FriendSnapshot],
     friends_loading: bool,
@@ -130,6 +131,7 @@ pub fn render_dock(
             .gap(px(density.gap))
             .child(render_room_pane(
                 room,
+                insights,
                 palette,
                 density,
                 cb.on_refresh_room,
@@ -189,6 +191,7 @@ fn resolved_room_members(room: &RoomViewState) -> &[ResolvedLobbyMember] {
 
 fn render_room_pane(
     room: &RoomViewState,
+    insights: &crate::insights::Insights,
     palette: Palette,
     density: DensityMetrics,
     on_refresh: ActionCb,
@@ -285,7 +288,7 @@ fn render_room_pane(
             .bg(palette.bg_card)
             .overflow_hidden()
             .children(members.iter().enumerate().map(|(i, m)| {
-                div()
+                let row = div()
                     .px(px(10.0))
                     .py(px(if density.is_compact { 6.0 } else { 8.0 }))
                     .when(i > 0, |el| el.border_t_1().border_color(palette.border))
@@ -322,7 +325,13 @@ fn render_room_pane(
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(palette.text_secondary)
                             .child(format!("{} 分", m.score)),
-                    )
+                    );
+                crate::views::insights::with_matchup(
+                    row,
+                    insights.peer(&RoomViewState::member_key(m), m.is_roster_member),
+                    palette,
+                    density,
+                )
             }))
     };
 

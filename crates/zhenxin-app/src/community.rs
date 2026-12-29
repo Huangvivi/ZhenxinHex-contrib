@@ -49,6 +49,7 @@ pub struct TeamBoard {
     pub waiting: bool,
     pub plan: TeamPlan,
     pub positions: HashMap<String, String>,
+    pub accounts: HashMap<String, String>,
     pub my_key: String,
 }
 
@@ -278,6 +279,7 @@ impl Community {
             round: chosen.round,
             waiting: chosen.waiting,
             plan: chosen.plan.clone(),
+            accounts: chosen.accounts.clone(),
             ..Default::default()
         };
         for (key, account) in &chosen.accounts {
@@ -498,6 +500,7 @@ mod tests {
         let board = c.board.as_ref().unwrap();
         assert_eq!(board.my_key, "person");
         assert_eq!(board.positions["person"], "spectator");
+        assert_eq!(board.accounts["person"], "p0");
         c.directory.rooms[0].plan = None;
         c.sync_board(&room, &roster);
         assert!(c.board.is_none());

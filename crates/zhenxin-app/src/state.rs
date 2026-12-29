@@ -17,6 +17,8 @@ use zhenxin_core::{
 pub enum NavTab {
     #[default]
     Record,
+    CustomMatches,
+    Matchups,
     Roster,
     Room,
     Admin,
@@ -27,6 +29,8 @@ impl NavTab {
     pub fn label(self) -> &'static str {
         match self {
             Self::Record => "战绩",
+            Self::CustomMatches => "总战绩",
+            Self::Matchups => "敌友胜率",
             Self::Roster => "排行榜",
             Self::Room => "房间分队",
             Self::Admin => "管理",
@@ -77,7 +81,7 @@ pub struct RecordQueryKey {
 pub enum FeedbackScope {
     #[default]
     Global,
-    RecordDetail,
+    RecordDetail(u64),
     Roster,
     Friends,
     Room,
@@ -204,6 +208,12 @@ pub struct LcuStatus {
 }
 
 impl LcuStatus {
+    pub fn logged_in(&self) -> Option<&SummonerSnapshot> {
+        self.summoner
+            .as_ref()
+            .filter(|s| self.connected && zhenxin_core::valid_capture_account(&s.puuid))
+    }
+
     /// 返回中文阶段名称。
     pub fn phase_label(&self) -> &'static str {
         if !self.connected {
@@ -359,6 +369,7 @@ pub struct RosterState {
     pub config: ScoringConfig,
     pub players: Vec<PlayerProfile>,
     pub pending_puuids: HashSet<String>,
+    pub client_puuids: HashSet<String>,
     pub total_matches: usize,
     pub valid_matches: usize,
     #[allow(dead_code)]
@@ -397,6 +408,7 @@ impl RosterState {
         self.roster_revision = resp.roster_revision;
         self.config = resp.config;
         self.players = resp.players;
+        self.client_puuids = resp.client_puuids.into_iter().collect();
         self.pending_puuids = resp.pending_puuids.into_iter().collect();
         self.total_matches = resp.total_matches;
         self.valid_matches = resp.valid_matches;
@@ -405,6 +417,14 @@ impl RosterState {
         self.loading = false;
         self.error = None;
     }
+}
+
+/// 赛后浮窗也在个人战绩页展示详情，但不依附默认玩家的选择。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DetailSource {
+    Personal,
+    CustomMatches,
+    Postgame,
 }
 
 /// 战绩页状态。
@@ -423,7 +443,9 @@ pub struct RecordViewState {
     pub page_size: usize,
     pub selected_match: Option<MatchDetailResponse>,
     pub detail_req_id: u64,
-    pub detail_anim_seq: u64,
+    /// 同一抽屉刷新只更新请求号；切换对局、关闭时才刷新会话号。
+    pub detail_session_id: u64,
+    pub detail_source: Option<DetailSource>,
     pub detail_target: Option<(String, i64)>,
     pub detail_dirty: bool,
     pub detail_feedback: Option<(bool, String)>,
@@ -449,7 +471,8 @@ impl Default for RecordViewState {
             page_size: 15,
             selected_match: None,
             detail_req_id: 0,
-            detail_anim_seq: 0,
+            detail_session_id: 0,
+            detail_source: None,
             detail_target: None,
             detail_dirty: false,
             detail_feedback: None,
@@ -458,6 +481,32 @@ impl Default for RecordViewState {
             loading_detail: false,
             error: None,
             error_expires_at: None,
+        }
+    }
+}
+
+impl RecordViewState {
+    pub fn reset_detail(&mut self, source: Option<DetailSource>) {
+        self.detail_req_id = self.detail_req_id.wrapping_add(1).max(1);
+        self.detail_session_id = self.detail_session_id.wrapping_add(1).max(1);
+        self.detail_source = source;
+        self.detail_target = None;
+        self.selected_match = None;
+        self.detail_dirty = false;
+        self.detail_feedback = None;
+        self.detail_error = None;
+        self.loading_detail = false;
+    }
+
+    pub fn close_personal_detail(&mut self) {
+        if self.detail_source == Some(DetailSource::Personal) {
+            self.reset_detail(None);
+        }
+    }
+
+    pub fn apply_detail_feedback(&mut self, session_id: u64, ok: bool, message: String) {
+        if self.detail_target.is_some() && self.detail_session_id == session_id {
+            self.detail_feedback = Some((ok, message));
         }
     }
 }
@@ -1005,6 +1054,16 @@ pub enum AppEvent {
         config_gen: u64,
         error: String,
     },
+    MatchupsLoaded {
+        config_gen: u64,
+        req_id: u64,
+        result: Result<zhenxin_core::MatchupsResponse, crate::api::ApiError>,
+    },
+    CustomMatchesLoaded {
+        config_gen: u64,
+        req_id: u64,
+        result: Result<zhenxin_core::CustomMatchesResponse, crate::api::ApiError>,
+    },
     RecordLoaded {
         config_gen: u64,
         req_id: u64,
@@ -1124,6 +1183,16 @@ pub enum AppCommand {
     SyncSelfMatches,
     SyncRosterMatches,
     LoadFriends,
+    LoadMatchups {
+        config_gen: u64,
+        req_id: u64,
+        puuid: String,
+    },
+    LoadCustomMatches {
+        config_gen: u64,
+        req_id: u64,
+        query: zhenxin_core::CustomMatchQuery,
+    },
     LoadPlayerRecord {
         config_gen: u64,
         req_id: u64,
@@ -1230,6 +1299,55 @@ pub enum AppCommand {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn late_enrollment_feedback_does_not_move_to_another_match() {
+        let mut record = RecordViewState::default();
+        record.reset_detail(Some(DetailSource::Personal));
+        record.detail_target = Some(("CN".into(), 2));
+        let session = record.detail_session_id;
+        record.detail_req_id += 1; // 后台同步重载同一局。
+        record.apply_detail_feedback(session, false, "本局".into());
+        assert_eq!(record.detail_feedback, Some((false, "本局".into())));
+        record.close_personal_detail();
+        assert!(record.detail_target.is_none());
+        record.reset_detail(Some(DetailSource::Personal));
+        record.detail_target = Some(("CN".into(), 3));
+        record.apply_detail_feedback(session, true, "旧对局".into());
+        assert!(record.detail_feedback.is_none());
+    }
+
+    #[test]
+    fn default_player_reselection_keeps_postgame_and_custom_detail_feedback() {
+        for source in [DetailSource::Postgame, DetailSource::CustomMatches] {
+            let mut record = RecordViewState::default();
+            record.reset_detail(Some(source));
+            record.detail_target = Some(("CN".into(), 7));
+            let session = record.detail_session_id;
+            record.close_personal_detail();
+            record.detail_req_id += 1;
+            record.apply_detail_feedback(session, true, "已入册".into());
+            assert_eq!(record.detail_target, Some(("CN".into(), 7)));
+            assert_eq!(record.detail_feedback, Some((true, "已入册".into())));
+            record.reset_detail(None);
+            record.apply_detail_feedback(session, true, "过期反馈".into());
+            assert!(record.detail_feedback.is_none());
+        }
+    }
+
+    #[test]
+    fn login_requires_a_connected_valid_account() {
+        let mut lcu = LcuStatus {
+            connected: true,
+            summoner: Some(SummonerSnapshot::default()),
+            ..Default::default()
+        };
+        assert!(lcu.logged_in().is_none());
+        lcu.summoner.as_mut().unwrap().puuid = "synthetic".into();
+        assert!(lcu.logged_in().is_some());
+        lcu.connected = false;
+        assert!(lcu.logged_in().is_none());
+    }
 
     fn live_room() -> RoomViewState {
         RoomViewState {
@@ -1532,6 +1650,37 @@ mod tests {
         assert!(room.registration_request("CN").is_err());
         roster.from_offline_cache = true;
         assert!(room.balance_request(&roster).is_err());
+    }
+
+    #[test]
+    fn old_cache_clears_account_tags_and_aliases_mark_only_their_owner() {
+        let player = PlayerProfile {
+            accounts: vec![zhenxin_core::PlayerAccount {
+                puuid: "alt".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut roster = RosterState::default();
+        roster.apply_response(
+            RosterResponse {
+                client_puuids: vec!["alt".into()],
+                ..Default::default()
+            },
+            false,
+        );
+        assert!(crate::views::roster::has_client(
+            &player,
+            &roster.client_puuids
+        ));
+        assert!(!crate::views::roster::has_client(
+            &PlayerProfile::default(),
+            &roster.client_puuids
+        ));
+        let mut old = serde_json::to_value(RosterResponse::default()).unwrap();
+        old.as_object_mut().unwrap().remove("clientPuuids");
+        roster.apply_response(serde_json::from_value(old).unwrap(), true);
+        assert!(roster.client_puuids.is_empty());
     }
 
     #[test]

@@ -224,7 +224,13 @@ fn update_button(
 }
 
 fn nav_tabs(show_admin: bool) -> Vec<NavTab> {
-    let mut tabs = vec![NavTab::Record, NavTab::Roster, NavTab::Room];
+    let mut tabs = vec![
+        NavTab::Record,
+        NavTab::CustomMatches,
+        NavTab::Matchups,
+        NavTab::Roster,
+        NavTab::Room,
+    ];
     if show_admin {
         tabs.push(NavTab::Admin);
     }
@@ -329,7 +335,7 @@ pub(crate) fn render_titlebar(
             .into_any_element()
     };
 
-    let nav_px = if density.is_compact { 10.0 } else { 12.0 };
+    let nav_px = if density.is_compact { 7.0 } else { 9.0 };
     let nav_el: Div = div()
         .flex()
         .items_center()
