@@ -1,6 +1,6 @@
 # ZhenxinHex 代理开发规范
 
-本文件面向参与 ZhenxinHex 开发的编码代理。当前仓库版本为 **v0.4.1**，采用 Rust edition 2021 的 4-crate Workspace，业务接口统一为 `/api/v2`，健康检查为 `/api/health`，最低兼容客户端版本为 `0.3.0`。旧版业务路由返回 `426 CLIENT_UPGRADE_REQUIRED`。
+本文件面向参与 ZhenxinHex 开发的编码代理。当前仓库版本为 **v0.5.0**，采用 Rust edition 2021 的 4-crate Workspace，业务接口统一为 `/api/v2`，健康检查为 `/api/health`，最低兼容客户端版本为 `0.3.0`。旧版业务路由返回 `426 CLIENT_UPGRADE_REQUIRED`。
 
 ## 目录与模块索引
 
