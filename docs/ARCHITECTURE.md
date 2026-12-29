@@ -8,11 +8,11 @@ ZhenxinHex 采用前后端分离、共享契约、服务端统一计算的 4-cra
 
 ```mermaid
 flowchart LR
-    LOL["LOL 客户端 (LCU HTTPS)"] -->|"5s 轮询 / 对局详情 / 房间成员 / 图标"| LCU["zhenxin-lcu"]
+    LOL["LOL 客户端（LCU HTTPS）"] -->|"5 s 轮询 / 对局详情 / 房间成员 / 图标"| LCU["zhenxin-lcu"]
     CDN["Data Dragon / Community Dragon"] -.->|"zh_CN 目录与图标兜底"| LCU
     LCU --> RT["zhenxin-app 后台 Tokio 线程"]
-    RT <-->|"mpsc 通道 (120ms 泵取)"| UI["zhenxin-app GPUI 主线程"]
-    RT -->|"HTTPS / Bearer Token"| SRV["zhenxin-server (Axum 0.8)"]
+    RT <-->|"mpsc 通道（120 ms 泵取）"| UI["zhenxin-app GPUI 主线程"]
+    RT -->|"HTTPS / Bearer Token"| SRV["zhenxin-server（Axum 0.8）"]
     SRV --> DB[("SQLite WAL")]
     CORE["zhenxin-core"] --> LCU
     CORE --> SRV
@@ -23,10 +23,10 @@ flowchart LR
 
 | Crate | 职责 | 关键依赖 |
 | --- | --- | --- |
-| `zhenxin-core` | 前后端共享 DTO、枚举、采集证据与账号格式校验 | `serde` |
-| `zhenxin-lcu` | 读取 Windows `LeagueClientUx.exe` 命令行/lockfile 凭据（非 Windows 为 stub）、纯 HTTP LCU 封装（含 Riot ID 控制字符清洗与 `alias/lookup` 查询、好友列表、`playerAugment1..6` 海克斯采集）、LCU + Data Dragon / Community Dragon 混合资源目录（`GameAssetCatalog`）与图标缓存 | `reqwest` (rustls), `moka`, `regex`, `ntapi`/`winapi` (Windows) |
-| `zhenxin-server` | REST API 路由、双 Token 鉴权中间件、SQLite WAL 事务、资格判定、贡献与能力重放、排名、分组、候选发布、容器化部署 | `axum 0.8`, `rusqlite` (bundled), `subtle`, `tower-http` |
-| `zhenxin-app` | GPUI 原生桌面壳层（44px 融合顶栏、左置侧栏开关、可拖拽调宽/可折叠左花名册速切栏与右联动抽屉、26px 底栏）、4 个常规主视图 + 独立管理模块 + 主舞台详尽对局详情、海克斯鎏金深/浅双外观、Windows 系统托盘（隐藏移除任务栏图标）、本地配置与离线名单缓存 | `gpui-kit 1.1.0`, `tray-icon 0.29`, `image`, `raw-window-handle`, `winapi` (Windows), `winresource` |
+| `zhenxin-core` | 前后端共享 DTO、枚举、采集证据、房间协议、七项荣誉计算和账号格式校验 | `serde` |
+| `zhenxin-lcu` | 读取 Windows `LeagueClientUx.exe` 命令行与 lockfile 凭据（非 Windows 为 stub）；封装纯 HTTP LCU 接口（Riot ID 控制字符清洗、`alias/lookup` 查询、好友列表、实时房间和 `playerAugment1..6` 海克斯采集）；维护 LCU 与 Data Dragon / Community Dragon 混合资源目录（`GameAssetCatalog`）及图标缓存 | `reqwest`（rustls）、`moka`、`regex`、`ntapi`/`winapi`（Windows） |
+| `zhenxin-server` | REST API 路由、双 Token 鉴权中间件、SQLite WAL 事务、资格判定、贡献与能力重放、排名、分组、候选发布、内存共享房间与容器化部署 | `axum 0.8`、`rusqlite`（bundled）、`subtle`、`tower-http` |
+| `zhenxin-app` | GPUI 原生桌面壳层（顶栏舒适 `48 px` / 紧凑 `42 px`、左置侧栏开关、更新入口、可拖拽调宽/折叠的左花名册栏与右联动抽屉、底栏舒适 `30 px` / 紧凑 `26 px`）、4 个常规主视图、独立管理模块、主舞台对局详情、跟随系统/深/浅外观、6 组强调色预设、舒适/紧凑密度、独立浮窗、赛后战报、Windows 系统托盘、本地配置与离线名单缓存 | `gpui-kit 1.1.0`、`tray-icon 0.29`、`image`、`raw-window-handle`、`winapi`（Windows）、`winresource` |
 
 ## 2. 数据库设计（SQLite WAL）
 
@@ -38,7 +38,7 @@ v0.2.0 基础表脚本位于 `crates/zhenxin-server/migrations/001_init.sql`，�
 | `player_accounts` | 绑定的 LOL 账号映射 | `puuid` 主键，外键级联删除；部分唯一索引 `one_primary` 保证每人至多一个主号；索引 `owner(player_id)` |
 | `matches` | 原始对局与判定状态 | 复合主键 `(platform_id, game_id)`，保存 `raw_detail_json`、`matched_roster_count`、`is_valid_custom`、`manual_override` |
 | `match_participants` | 对局参与者检索索引表 | 复合主键 `(platform_id, game_id, participant_id)`；索引 `participant_account(puuid)` 与 `participant_player(resolved_player_id, champion_id)` |
-| `player_ratings` | V1 玩家评分与汇总统计快照 | `player_id` 主键，保存 `mu`, `sigma`, `display_score`, `confidence`, `games_count`, `wins`, `losses`, `last_delta`, `stats_json` |
+| `player_ratings` | V1 玩家评分与汇总统计快照 | `player_id` 主键，保存 `mu`、`sigma`、`display_score`、`confidence`、`games_count`、`wins`、`losses`、`last_delta` 和 `stats_json` |
 | `match_rating_deltas` | V1 单场评分变动明细 | 复合主键 `(platform_id, game_id, player_id)`；索引 `delta_player(player_id)` |
 | `server_settings` | 服务端持久化配置 | `key` 主键（如 `scoring` JSON、`updatedAt` 时间戳） |
 
@@ -73,14 +73,14 @@ V2 使用 [002_rating_v2.sql](../crates/zhenxin-server/migrations/002_rating_v2.
 | 管理员 | `PATCH` 或 `DELETE /roster/players/{id}`、`POST /roster/players/{id}/accounts`、`DELETE /roster/accounts/{puuid}?expectedPlayerId={id}` | 维护名单和账号。解绑时核对编辑区的当前归属，归属变化返回 `409` |
 | 管理员 | `GET /admin/reviews`、`GET /admin/guests`、`GET /admin/rating-rules`、`GET /admin/audit` | 审核、访客、规则与审计 |
 | 管理员 | `PATCH /admin/matches/{platform}/{id}/decision`、`PUT /admin/matches/{platform}/{id}/participants/{slot}/identity` | 提交资格变更或单局纠正，必须附原因 |
-| 管理员 | `POST /admin/rating-runs`、`GET /admin/rating-runs/{id}`、`GET /admin/rating-runs/{id}/diff` | 创建试算、轮询状态、查看逐人差异 |
+| 管理员 | `GET` 或 `POST /admin/rating-runs`、`GET /admin/rating-runs/{id}`、`GET /admin/rating-runs/{id}/diff` | 查询批次列表、创建试算、轮询状态和查看逐人差异 |
 | 管理员 | `POST /admin/rating-runs/{id}/publish`、`POST /admin/rating-runs/{id}/rollback` | 校验并发布，或发起回退 |
 
-采集端标明版本和字段可用性。服务端跳过重复战报，对同一场缺失字段最多请求 3 次补传。可靠值相互矛盾时，服务端保留原战报，将冲突送审。管理员明确确认或排除并发布后，只关闭提交决定时已记录的冲突。恢复自动判定不会关闭冲突。服务端不采用客户端提供的正式分数、排名或权重。
+采集端标明版本和字段可用性。服务端跳过重复战报，对同一场缺失字段最多请求 3 次补传。可靠值相互矛盾时，服务端保留原战报并送审。管理员确认或排除并发布后，只关闭提交决定时已记录的冲突。恢复自动判定不会关闭冲突。服务端忽略客户端提交的正式分数、排名或权重。
 
 战绩统计用 `sampleCounts` 说明各项有效场次。KDA 的分子和分母只取击杀、死亡和助攻都可用的对局。某项没有有效样本时显示 `—`，有样本且值为零时显示零。V1 没有分项样本数，沿用旧聚合口径。
 
-身份解析顺序为单局纠正、长期绑定、稳定访客。十个账号和十名实际参赛者分别去重。自定义海克斯 5v5 先过硬条件，再查双方各 3 人、有效十人登记或人工确认。登记取服务端时间，按开局时刻校验 30 分钟有效期；账号集合匹配可换边，不可换人。相似阵容只提示，不改变资格。访客跨局更新但不公开排名，入册后重放归并。
+身份解析顺序为：单局纠正、长期绑定、稳定访客。十个账号和十名实际参赛者分别去重。自定义海克斯 5v5 先过硬条件，再查双方各 3 人、有效十人登记或人工确认。登记取服务端时间，按开局时刻校验 30 min 有效期；账号集合匹配可换边，不可换人。相似阵容只作提示，不改变资格。访客跨局更新但不公开排名，入册后重放归并。
 
 ## 4. 评分、重放与发布事务
 
@@ -96,7 +96,7 @@ V2 使用 [002_rating_v2.sql](../crates/zhenxin-server/migrations/002_rating_v2.
 正式读取始终指向当前批次 ← 事务切换生效指针 ← 确认并复核基准与输入版本
 ```
 
-试算状态为 `queued → running → ready → published`，出错标为 `failed`，输入或基准变化标为 `stale`。计算期间不长时间占有数据库连接锁。日常自动发布只读取已批准输入；新局使旧预览失效时重新试算，不沿用上一次确认。管理员核查增减场次、名单、名次、涨跌、奖章及身份变化后才发布历史修订。回退也须确认：无新增输入可切回旧批次，有新增输入则用旧规则重放最新已批准输入。
+试算状态为 `queued → running → ready → published`，出错标为 `failed`，输入或基准变化标为 `stale`。计算期间不长时间占用数据库连接锁。日常自动发布只读取已批准输入。新局使旧预览失效时必须重新试算，不沿用上一次确认。管理员核查增减场次、名单、名次、涨跌、奖章及身份变化后才发布历史修订。回退同样需要确认：无新增输入可切回旧批次，有新增输入则用旧规则重放最新已批准输入。
 
 ## 5. 服务端分组与客户端缓存
 
@@ -118,13 +118,24 @@ V2 使用 [002_rating_v2.sql](../crates/zhenxin-server/migrations/002_rating_v2.
 
 ## 7. GPUI 桌面壳层与并发模型
 
-- **窗口布局**：44px 融合无边框标题导航栏（`TitleBar` + 左置左侧栏折叠开关 + 离线快照徽章 [仅离线时展示] + 内联导航 [战绩 / 名单榜 / 均衡分组 / 管理 (仅管理员密钥校验通过后显示) / 设置] + 全局搜索 + 右侧抽屉折叠开关 + 主题切换） + 可拖拽调宽/可折叠左侧花名册速切栏（默认 `184px`，范围 `148–360px`，顶部置顶本机账号并以分割线隔开花名册主体） + 中央可滚动主舞台（海克斯鎏金深/浅双主题、4px 圆角、1px 分割线，战绩页默认锁定本机账号并在主舞台展开宽屏详尽对局详情） + 可拖拽调宽/可折叠右侧多态联动抽屉（默认 `282px`，范围 `220–480px`，专注实时房间 / LOL 好友一键添加） + 26px 自定义底部状态栏（LCU 阶段 / 同步进度 / 服务端状态与角色徽章）。
-- **系统托盘**：基于 `tray-icon 0.29`，内嵌 `assets/tray-icon.png` 并提供「显示主窗口」「立即同步本人战绩」「退出 ZhenxinHex」菜单；开启 `minimizeToTray`（Rust 字段 `minimize_to_tray`）后关闭窗口会调用 Win32 `ShowWindow(SW_HIDE)` 隐藏窗口并从任务栏移除图标，点击托盘左键或菜单「显示主窗口」时通过 `ShowWindow(SW_SHOW)` / `SW_RESTORE` 与 `SetForegroundWindow` 恢复。
-- **单向通道模型**：UI 主线程通过 `tokio::sync::mpsc::unbounded_channel` 向后台线程 `zhenxinhex-runtime` 发送 `AppCommand`；后台线程以 `5s` 周期轮询 LCU、拉取好友列表、响应主动录入请求、执行异步 HTTP 与图标任务，通过 `std::sync::mpsc::channel` 推送 `AppEvent`；UI 主线程每 `120ms` 经 `cx.spawn_in` 泵取通道与托盘事件、清理到期瞬态提示并按需触发 `cx.notify()`。
+- **窗口布局**：
+  - 顶栏（`ui/titlebar.rs`）：融合无边框 `TitleBar`，舒适高 `48 px`、紧凑高 `42 px`。左侧依次是 Logo、应用名（离线时显示“离线快照”徽章）、左侧栏折叠开关和主导航标签（战绩 / 名单榜 / 均衡分组 / 管理 [仅管理员密钥校验通过后显示] / 设置）；右侧依次是更新入口、右侧抽屉折叠开关和外观切换。
+  - 左侧花名册栏（`ui/sidebar.rs`）：支持拖拽调宽和折叠，默认 `236 px`，范围 `188 px～360 px`。顶部内置搜索框并置顶本机账号，主体展示排名列表。
+  - 中央主舞台：最小宽度 `420 px`，支持滚动。战绩页默认锁定本机账号，并在主舞台展开宽屏对局详情。界面支持跟随系统、深色和浅色模式，内置 6 组强调色预设，提供舒适与紧凑两档显示密度。
+  - 右侧多态联动抽屉（`ui/dock.rs`）：支持拖拽调宽和折叠，默认 `268 px`，范围 `220 px～480 px`。提供“房间”和“好友”两个页签。
+  - 底部状态栏（`ui/statusbar.rs`）：舒适高 `30 px`、紧凑高 `26 px`，分三区展示 LCU 阶段、同步进度、服务端状态与角色徽章。
+- **系统托盘**：基于 `tray-icon 0.29`，内嵌 `assets/tray-icon.png`，提供“显示主窗口”“立即同步本人战绩”和“退出 ZhenxinHex”菜单。开启 `minimizeToTray`（Rust 字段 `minimize_to_tray`）后，关闭窗口会调用 Win32 `ShowWindow(SW_HIDE)` 隐藏窗口并移除任务栏图标。点击托盘左键或菜单“显示主窗口”时，通过 `ShowWindow(SW_SHOW)` / `SW_RESTORE` 与 `SetForegroundWindow` 恢复窗口。
+- **单向通道模型**：UI 主线程通过 `tokio::sync::mpsc::unbounded_channel` 向后台线程 `zhenxinhex-runtime` 发送 `AppCommand`。后台线程每 `5 s` 轮询 LCU、拉取好友列表、响应主动录入请求并执行异步 HTTP 与图标任务，再经 `std::sync::mpsc::channel` 推送 `AppEvent`。UI 主线程每 `120 ms` 经 `cx.spawn_in` 泵取通道与托盘事件，清理到期瞬态提示并按需触发 `cx.notify()`。
 
-## 8. 成员添加与双令牌权限边界
+## 8. 共享房间、协作与荣誉口径
 
-- **普通成员（`MEMBER_TOKEN`）**：除查询、上传对局与解析房间外，可执行 `POST /api/v2/roster/players` 新增名单成员（覆盖 LCU 查找新增、好友一键添加、自定义房间新面孔录入、战绩详情与当前账号手动加入名单；连接、切号、登记均不自动入册）。
-- **管理员（`ADMIN_TOKEN`）**：拥有成员全部权限，另独占玩家编辑/删除、绑定/解绑小号、评分规则修改、历史试算与发布、单局身份和资格审核权限。客户端将普通访问令牌（`apiToken`）与管理员服务器密钥（`adminToken`）分离存储：仅当 `adminToken` 非空且通过 `GET /api/v2/auth/whoami` 校验返回 `AuthRole::Admin` 后，才展示顶栏 **管理** 模块（`views/admin.rs`）及对局详情中的覆写操作；所有管理接口请求严格使用独立的 `admin_client` 发送。
-- **审计边界**：服务端逐请求鉴权。共享令牌只能确认角色，审计保存角色、操作、原因和时间。上传者备注不证明自然人身份。日志不得记录令牌。
-- **Riot ID 查找清洗**：`zhenxin-lcu` 与客户端在查询前会剔除从游戏客户端复制时常见的不可见 Unicode 格式/双向隔离控制字符（如 `U+2066` / `U+2069`、`U+200B..=U+200F`、`U+FEFF`），将全角 `＃` 归一化为 `#`，优先调用 `lol-summoner/v1/alias/lookup` 再经 `puuid` 拉取完整召唤师信息，未命中或无 `#` 时回退至 `lol-summoner/v1/summoners?name=...`。
+- **共享房间内存状态机（`crates/zhenxin-server/src/rooms/`）**：房间目录、分队方案、候补队列和会话只保存在单个服务端进程内存中，不写入 SQLite，重启即清空。路由挂载于 `/api/v2/rooms`，单路由请求体上限 `32 KB`，会话 TTL `120 s`（上限 512），房间上限 32，单房队列上限 64，并发分队信号量为 4。除 Bearer Token 外，除签发会话外的房间请求还需携带 `X-Room-Session`。
+- **客户端协作、浮窗与更新管线**：`community.rs` 与 `room_session/` 管理房间发布、换边留位和排队补位；`overlay/` 渲染跟随前台 LOL 客户端窗口的独立浮窗并在游戏中隐藏；`postgame.rs` 展示赛后十人战报；`welcome.rs` 提供首次启动连接引导；`updater/` 实现直连优先、签名清单 `ZhenxinHex-update.json` 下载与 Ed25519 内置公钥验签。
+- **七项对局荣誉（`crates/zhenxin-core/src/honors.rs`）**：仅基于完整 5v5 的十人数据计算全场第一，依次为经济、补刀（含野怪）、击杀、助攻、承受伤害、控制时长（`timeCCingOthers` 原值）和总治疗。某项需要十人数据均可用且最高值为正；正值并列者均可获得。荣誉仅作展示，不影响评分。
+
+## 9. 成员添加与双令牌权限边界
+
+- **普通成员（`MEMBER_TOKEN`）**：除查询、上传对局与解析房间外，可调用 `POST /api/v2/roster/players` 新增名单成员（含 LCU 查找新增、好友一键添加、房间新面孔录入、战绩详情与当前账号手动加入名单）。连接、切号和登记均不自动入册。
+- **管理员（`ADMIN_TOKEN`）**：拥有成员全部权限，另独占玩家编辑/删除、绑定/解绑小号、评分规则修改、历史试算与发布、单局身份和资格审核权限。客户端分开保存普通访问令牌（`apiToken`）和管理员服务器密钥（`adminToken`）。只有 `adminToken` 非空且通过 `GET /api/v2/auth/whoami` 返回 `AuthRole::Admin` 后，才展示顶栏 **管理** 模块（`views/admin.rs`）与对局详情中的覆写操作。管理请求固定使用独立的 `admin_client` 发送。
+- **审计边界**：服务端逐请求鉴权。共享令牌只能确认角色，审计日志记录角色、操作、原因和时间。上传者备注不证明自然人身份。日志不得记录令牌。
+- **Riot ID 查找清洗**：`zhenxin-lcu` 和客户端在查询前会剔除从游戏客户端复制时常见的不可见 Unicode 控制字符（如 `U+2066`、`U+2069`、`U+200B..=U+200F`、`U+FEFF`），把全角 `＃` 转为 `#`。查找时先调用 `lol-summoner/v1/alias/lookup`，再按 `puuid` 拉取完整召唤师信息；未命中或无 `#` 时回退到 `lol-summoner/v1/summoners?name=...`。

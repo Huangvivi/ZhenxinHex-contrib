@@ -13,7 +13,7 @@
 
 ## 2. 快速部署（Docker Compose）
 
-仓库根目录已提供 `docker-compose.yml` 与 `.env.example`。在独立部署目录中操作，建议先把 Compose 的 `image:` 固定到明确发布标签（如 `ghcr.io/jxqg/zhenxinhex-server:v0.4.1`）或经过核验的镜像摘要，避免因 `latest` 漂移导致跨大版本误升。
+仓库根目录已提供 `docker-compose.yml` 与 `.env.example`。在独立部署目录中操作时，先把 `image:` 固定到明确发布标签（例如 `ghcr.io/jxqg/zhenxinhex-server:v0.4.1`）或已核验的镜像摘要，防止 `latest` 漂移导致跨大版本误升。
 
 ### 第一步：生成并填写 `.env`
 
@@ -38,11 +38,11 @@ DATABASE_PATH=/data/zhenxinhex.sqlite3
 BIND_ADDR=0.0.0.0:8787
 ```
 
-> 不要将 `.env` 提交到代码仓库。若需修改默认端口，请同步调整 `docker-compose.yml` 中的端口映射与 `BIND_ADDR`（或仅改宿主机映射端口，如 `"127.0.0.1:8787:8787"`）。
+> 不要把 `.env` 提交到代码仓库。需要修改默认端口时，请同步调整 `docker-compose.yml` 的端口映射与 `BIND_ADDR`，或只改宿主机映射端口（例如 `"127.0.0.1:8787:8787"`）。
 
 ### 第二步：创建数据目录并设置权限
 
-服务端容器镜像使用非 root 系统用户 `zhenxin`（UID `10001`）运行。在 Linux 宿主机上挂载 `./data` 前，需提前赋予写权限，否则 SQLite 初始化建表或创建 `-wal` / `-shm` 文件会失败：
+服务端容器镜像以非 root 用户 `zhenxin`（UID `10001`）运行。在 Linux 宿主机挂载 `./data` 前，先授予写权限，否则 SQLite 建表或创建 `-wal` 与 `-shm` 文件会失败：
 
 ```bash
 mkdir -p ./data
@@ -57,7 +57,7 @@ docker compose ps
 docker compose logs -f server
 ```
 
-默认镜像为 `ghcr.io/jxqg/zhenxinhex-server:latest`。若使用 Fork 仓库自行发布，请将 `docker-compose.yml` 中的 `image:` 替换为你自己的 `ghcr.io/<owner>/zhenxinhex-server:<tag>`（`owner` 须为小写）。
+默认镜像为 `ghcr.io/jxqg/zhenxinhex-server:latest`。若使用 Fork 仓库自行发布，请把 `docker-compose.yml` 中的 `image:` 改为 `ghcr.io/<owner>/zhenxinhex-server:<tag>`（`owner` 须为小写）。
 
 如需本地从源码构建，取消 `docker-compose.yml` 中 `build:` 段落注释后执行：
 
@@ -99,7 +99,7 @@ curl -fsS -H "Authorization: Bearer $ADMIN_TOKEN" http://127.0.0.1:8787/api/v2/a
 
 ## 3. HTTPS 反向代理
 
-公网访问场景建议将容器端口绑定到 `127.0.0.1:8787`（例如 `docker-compose.yml` 中改为 `"127.0.0.1:8787:8787"`），并在前置反向代理中终止 TLS。服务端单次请求体上限为 `16 MB`（`DefaultBodyLimit::max(16 * 1024 * 1024)`），反代配置中应放行相应体积。
+公网访问场景建议把容器端口绑定到 `127.0.0.1:8787`（如 `"127.0.0.1:8787:8787"`），并在前置反向代理终止 TLS。服务端单次请求体上限为 `16 MB`（`DefaultBodyLimit::max(16 * 1024 * 1024)`），反代配置需要放行相同体积。反向代理应透传 `Authorization` 和 `X-Room-Session`，关闭 `/api/v2/rooms` 缓存，也不要在访问日志中记录请求头。
 
 ### Caddy 示例
 
@@ -172,14 +172,14 @@ sha256sum -c "$archive.sha256" && mkdir -m 700 ./rehearsal && tar -xzf "$archive
 1. 准备同版本安装包、便携包、镜像及回退材料，通知暂停上传。冻结最终输入，重新备份、校验。针对这份最新快照迁移，不能直接发布演练候选或覆盖旧目录。
 2. 管理员通过 `POST /admin/rating-runs` 创建试算，`GET /admin/rating-runs/{id}` 查询状态，`GET /admin/rating-runs/{id}/diff` 查看差异。核对基准批次、规则、输入修订和身份版本。`stale` 必须重新试算和复核，`failed` 先查明原因。
 3. **仅在管理员确认后**对 `ready` 批次执行 `POST /admin/rating-runs/{id}/publish`。切换必须在事务内再次检查版本；任何校验失败保持旧榜，不放开写入。不得直接改库指定排名或指针。
-4. 验证 `/api/health` 和两种角色；旧版所有业务入口（查询、上传、房间、管理等）应返回 `426 CLIENT_UPGRADE_REQUIRED`，而非仅拦身份检查。旧离线缓存无法远程清除，告知用户作废并从新版刷新。核实新版榜单、战绩、详情和分组批次一致后恢复上传。
+4. 验证 `/api/health` 和两种角色。查询、上传、房间、管理等所有旧版业务入口都应返回 `426 CLIENT_UPGRADE_REQUIRED`，不要只拦身份检查。旧离线缓存无法远程清除，请提醒用户作废并从新版刷新。核实新版榜单、战绩、详情和分组批次一致后，再恢复上传。
 5. 观察首批正常新局的去重、十人事件、自动发布、排行榜刷新、待审数量和后台失败。普通顺序新局自动发布；补录、纠正、归并、规则等影响历史的变更仍需试算确认，不能顺带发布。日志与反馈中不附凭据、原始战报或玩家标识。
 
 ### 4.4 回退与灾难恢复
 
 - **规则回退**：先暂停发布，保全当前输入与审计。管理员通过 `POST /admin/rating-runs/{id}/rollback` 发起。没有新增输入且版本兼容时可确认切回上一正式批次；已有新增输入时，用上一规则重放最新已批准输入，检查差异后再发布。不能用旧库抹掉新战绩。
 - **首次切换失败**：保持维护或只读，保留候选库及所有新上传。若尚无新增写入，可重新挂载核验过的原库并使用原镜像和配套客户端。若有新增写入，先隔离核对和补回增量；无法证明完整性时不得恢复写入。旧二进制不得直接打开已迁移库。
-- **存储损坏**：停止写入并保留现场，在全新目录按 4.2 恢复最近可信快照，核验权限、完整性、规则和批次，再补齐可恢复增量。确认数据无遗漏及版本匹配后切换挂载，重新创建服务并复验健康、鉴权、战绩与榜单。不能删除原目录后原地解压。
+- **存储损坏**：停止写入并保留现场，在全新目录按 4.2 恢复最近可信快照。核验权限、完整性、规则和批次后，再补齐可恢复增量。确认数据无遗漏且版本匹配后，切换挂载、重建服务并复验健康、鉴权、战绩与榜单。不要删除原目录后原地解压。
 
 ## 5. 桌面客户端连接配置
 
@@ -195,9 +195,9 @@ sha256sum -c "$archive.sha256" && mkdir -m 700 ./rehearsal && tar -xzf "$archive
 | 启动失败：`口令须为非空且不含空格的可见 ASCII 字符串` 或 `两种口令不能相同` | 检查 `.env` 中 `MEMBER_TOKEN` 与 `ADMIN_TOKEN` 是否已填写、彼此不同且无多余空白字符 |
 | 容器启动报错 / SQLite 无法写入 `/data` | Linux 宿主机执行 `sudo chown -R 10001:10001 ./data`，确认非 root 用户 `zhenxin`（UID `10001`）拥有读写权限 |
 | `401`（`口令无效或缺失`） | 客户端未填 Token 或与服务端 `.env` 不一致；确认请求头为 `Authorization: Bearer <token>` |
-| `403`（`需要管理员权限`） | 正在调用修改/删除玩家、绑/解绑小号、改配置、手动重算或覆写对局等接口，请确认已在 **设置 → 管理员服务器密钥** 中填写有效 `ADMIN_TOKEN` 并通过校验 |
+| `403`（`需要管理员权限`） | 调用修改或删除玩家、绑定或解绑小号、改配置、手动重算或覆写对局等接口时，请确认已在 **设置 → 管理员服务器密钥** 填写有效 `ADMIN_TOKEN` 并通过校验 |
 | `404`（`未找到记录`） | 目标玩家 ID、PUUID 或对局不存在，请刷新名单后再试 |
 | `409`（`名称或账号已存在，或数据约束冲突`） | 新增玩家时 `displayName` 或 `puuid` 重复，或同一对局中 `participantId` 冲突导致事务回滚 |
-| 上传大批量对局报 `413` 或超时 | 确认反向代理 `client_max_body_size` 不小于 `16m`，并适当调高 `proxy_read_timeout`（如 `60s`） |
+| 上传大批量对局报 `413` 或超时 | 确认反向代理 `client_max_body_size` 不小于 `16m`，并调高 `proxy_read_timeout`（例如 `60s`） |
 | `426` | 客户端协议已停用，升级配套客户端并刷新缓存，不绕过检查 |
 | 候选批次 `stale` | 基准或输入变化；刷新正式批次，重新试算并审核 |
