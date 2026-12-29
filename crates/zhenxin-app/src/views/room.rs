@@ -3,7 +3,9 @@
 //! 左侧为模式成员池（支持锁蓝/锁红、同队/拆开约束、±25 临时改分与访客快捷录入），
 //! 右侧为 5v5 蓝红对称阵营沙盘、预测胜率天平条、多方案切换与约束标签区。
 
+use super::insights::{matchup_line, with_matchup};
 use crate::community::{Community, TeamBoard};
+use crate::insights::Insights;
 use crate::state::{RoomMode, RoomViewState, RosterState, MAX_SCORE_NUDGE, SCORE_NUDGE_STEP};
 use crate::theme::{DensityMetrics, Palette};
 use crate::ui::{badge_pill_sized, confidence_badge};
@@ -50,6 +52,7 @@ pub struct RoomCallbacks {
 /// 渲染左-右分屏 5v5 房间分队战术沙盘。
 #[allow(clippy::too_many_arguments)]
 pub fn render_room_view(
+    insights: &Insights,
     state: &RoomViewState,
     roster: &RosterState,
     can_add_member: bool,
@@ -349,6 +352,7 @@ pub fn render_room_view(
 
     if state.mode == RoomMode::Manual {
         root = root.child(render_offline_picker(
+            insights,
             state,
             &roster.players,
             palette,
@@ -357,7 +361,13 @@ pub fn render_room_view(
         ));
     }
     if let Some(board) = board {
-        root = root.child(render_board(board, shared.is_some(), palette, density));
+        root = root.child(render_board(
+            insights,
+            board,
+            shared.is_some(),
+            palette,
+            density,
+        ));
     }
 
     let split = div()
@@ -367,6 +377,7 @@ pub fn render_room_view(
         .gap(px(density.gap))
         .flex_wrap()
         .child(render_pool_panel(
+            insights,
             state,
             &members,
             can_add_member,
@@ -377,6 +388,7 @@ pub fn render_room_view(
             &cb,
         ))
         .child(render_sandbox_panel(
+            insights,
             state,
             &members,
             palette,
@@ -398,7 +410,13 @@ fn position_label(position: Option<&str>) -> &'static str {
     }
 }
 
-fn render_board(board: &TeamBoard, shared: bool, palette: Palette, density: DensityMetrics) -> Div {
+fn render_board(
+    insights: &Insights,
+    board: &TeamBoard,
+    shared: bool,
+    palette: Palette,
+    density: DensityMetrics,
+) -> Div {
     let sides = [
         (
             "蓝方方案",
@@ -487,7 +505,7 @@ fn render_board(board: &TeamBoard, shared: bool, palette: Palette, density: Dens
                                         }
                                         _ => palette.text_muted,
                                     };
-                                    div()
+                                    let row = div()
                                         .px_2()
                                         .py_1()
                                         .flex()
@@ -522,7 +540,13 @@ fn render_board(board: &TeamBoard, shared: bool, palette: Palette, density: Dens
                                                 .text_size(px(density.fs_xs))
                                                 .text_color(color)
                                                 .child(format!("实际：{}", position_label(actual))),
-                                        )
+                                        );
+                                    with_matchup(
+                                        row,
+                                        insights.peer(&m.id, m.is_roster_member),
+                                        palette,
+                                        density,
+                                    )
                                 }))
                         }),
                 ),
@@ -578,6 +602,7 @@ fn mode_chip(
 }
 
 fn render_offline_picker(
+    insights: &Insights,
     state: &RoomViewState,
     roster: &[PlayerProfile],
     palette: Palette,
@@ -649,13 +674,20 @@ fn render_offline_picker(
                         })
                         .hover(|s| s.bg(palette.bg_hover))
                         .on_click(move |_, w, cx| on_toggle(pid.clone(), w, cx))
+                        .flex()
+                        .flex_col()
+                        .gap_1()
                         .child(format!("{} ({})", p.display_name, p.rating.display_score))
+                        .when_some(insights.peer(&p.id, true), |el, peer| {
+                            el.child(matchup_line(peer, palette, density))
+                        })
                 })),
         )
 }
 
 #[allow(clippy::too_many_arguments)]
 fn render_pool_panel(
+    insights: &Insights,
     state: &RoomViewState,
     members: &[ResolvedLobbyMember],
     can_add_member: bool,
@@ -706,6 +738,7 @@ fn render_pool_panel(
             .children(members.iter().enumerate().map(|(i, m)| {
                 render_pool_row(
                     i,
+                    insights,
                     state,
                     m,
                     can_add_member,
@@ -730,6 +763,7 @@ fn render_pool_panel(
 #[allow(clippy::too_many_arguments)]
 fn render_pool_row(
     idx: usize,
+    insights: &Insights,
     state: &RoomViewState,
     m: &ResolvedLobbyMember,
     can_add_member: bool,
@@ -856,6 +890,9 @@ fn render_pool_row(
                         )),
                 ),
         )
+        .when_some(insights.peer(&key, m.is_roster_member), |el, peer| {
+            el.child(matchup_line(peer, palette, density))
+        })
         .child(
             div()
                 .flex()
@@ -1016,6 +1053,7 @@ fn mini_btn(
 }
 
 fn render_sandbox_panel(
+    insights: &Insights,
     state: &RoomViewState,
     members: &[ResolvedLobbyMember],
     palette: Palette,
@@ -1164,6 +1202,7 @@ fn render_sandbox_panel(
                 "蓝方 BLUE",
                 &plan.blue,
                 true,
+                insights,
                 state,
                 palette,
                 density,
@@ -1172,6 +1211,7 @@ fn render_sandbox_panel(
                 "红方 RED",
                 &plan.red,
                 false,
+                insights,
                 state,
                 palette,
                 density,
@@ -1237,6 +1277,7 @@ fn render_team_card(
     title: &'static str,
     team: &TeamSummary,
     is_blue: bool,
+    insights: &Insights,
     state: &RoomViewState,
     palette: Palette,
     density: DensityMetrics,
@@ -1292,7 +1333,7 @@ fn render_team_card(
         )
         .children(team.members.iter().enumerate().map(|(i, m)| {
             let is_locked = locked_list.contains(&m.id);
-            div()
+            let row = div()
                 .px_3()
                 .py(px(density.row_py))
                 .when(i > 0, |el| el.border_t_1().border_color(palette.border))
@@ -1338,7 +1379,13 @@ fn render_team_card(
                         .font_weight(FontWeight::BOLD)
                         .text_color(accent)
                         .child(format!("{} 分", m.score)),
-                )
+                );
+            with_matchup(
+                row,
+                insights.peer(&m.id, m.is_roster_member),
+                palette,
+                density,
+            )
         }))
 }
 

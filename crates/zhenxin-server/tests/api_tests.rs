@@ -1151,7 +1151,7 @@ fn failed_migration_rolls_back_all_v2_tables() {
     .unwrap();
     assert!(router(config.clone()).is_err());
     let state:(i32,i32)=db.query_row("SELECT (SELECT count(*) FROM players),
-        (SELECT count(*) FROM sqlite_master WHERE name IN ('rating_publications','roster_people','rating_runs'))",
+        (SELECT count(*) FROM sqlite_master WHERE name IN ('rating_publications','roster_people','rating_runs','client_accounts','custom_match_history'))",
         [],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
     assert_eq!(state, (1, 0));
     db.execute("UPDATE server_settings SET value_json='{}'", [])
@@ -1500,6 +1500,12 @@ async fn temporary_identity_never_credits_the_account_owner_or_other_matches() {
     let (id, diff) = preview(&app, None).await;
     assert_eq!(diff.after_matches, 2);
     publish(&app, &id).await;
+    let peers = matchups(&app, "p1").await;
+    assert_eq!(peers.players.len(), 9);
+    assert!(peers
+        .players
+        .iter()
+        .all(|p| p.ally.games + p.enemy.games == 1));
     let corrected = admin_detail(&app, 1).await;
     assert_eq!(slot(&corrected, 1).subject_id, "guest:temporary:CN:1:1");
     assert!(!slot(&corrected, 1).is_roster_member);
@@ -1771,4 +1777,159 @@ async fn pending_guest_reenrollment_is_idempotent_and_conflicts_are_specific() {
     let post_publish = call(&app, "POST", "/api/v2/roster/players", "member", req, 409).await;
     let err_msg = post_publish["error"].as_str().unwrap();
     assert!(err_msg.contains("已绑定到名单成员") && err_msg.contains("GuestTen"));
+}
+
+async fn matchups(app: &Router, puuid: &str) -> MatchupsResponse {
+    serde_json::from_value(
+        call(
+            app,
+            "POST",
+            "/api/v2/matchups",
+            "member",
+            json!({"puuid":puuid}),
+            200,
+        )
+        .await,
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn client_seen_is_account_scoped_persistent_and_does_not_enroll_or_replay() {
+    let (tmp, app) = setup();
+    let path = "/api/v2/client-accounts/seen";
+    for url in [path, "/api/v2/matchups"] {
+        call(&app, "POST", url, "", account(1), 401).await;
+        call(
+            &app,
+            "POST",
+            url,
+            "member",
+            json!({"puuid":"guest:p1"}),
+            400,
+        )
+        .await;
+    }
+    call(&app, "GET", "/api/v2/matches/custom", "", Value::Null, 401).await;
+    let before = roster(&app).await;
+    call(&app, "POST", path, "member", account(1), 204).await;
+    assert_eq!(roster(&app).await, before);
+    let id = add(&app, 1).await.id;
+    call(
+        &app,
+        "POST",
+        &format!("/api/v2/roster/players/{id}/accounts"),
+        "admin",
+        account(2),
+        200,
+    )
+    .await;
+    let published = roster(&app).await;
+    assert_eq!(published.client_puuids, ["p1"]);
+    call(&app, "POST", path, "member", account(1), 204).await;
+    drop(app);
+    let restored = router(test_config(&tmp)).unwrap();
+    assert_eq!(roster(&restored).await, published);
+}
+
+#[tokio::test]
+async fn matchups_use_login_outcome_and_published_peer_identity_only() {
+    let (_tmp, app) = setup();
+    let ids = seed(&app).await;
+    for (id, alias) in [(&ids[0], 11), (&ids[1], 12)] {
+        call(
+            &app,
+            "POST",
+            &format!("/api/v2/roster/players/{id}/accounts"),
+            "admin",
+            account(alias),
+            200,
+        )
+        .await;
+    }
+    let mut second = kiwi(3);
+    second.participants[1].puuid = "p6".into();
+    second.participants[5].puuid = "p12".into();
+    for p in &mut second.participants {
+        p.win = !p.win;
+    }
+    let mut alt = kiwi(4);
+    alt.participants[0].puuid = "p11".into();
+    assert_eq!(
+        ingest(&app, &[kiwi(2), second, alt, game(5)])
+            .await
+            .valid_custom,
+        3
+    );
+    ingest(&app, &[kiwi(1)]).await;
+    let before = matchups(&app, "p1").await;
+    assert_eq!(before.run_id, roster(&app).await.run_id);
+    assert_eq!(before.players.len(), 9);
+    let peer = before
+        .players
+        .iter()
+        .find(|p| p.player_id.as_ref() == Some(&ids[1]))
+        .unwrap();
+    assert_eq!(
+        (peer.ally.games, peer.ally.wins, peer.ally.win_rate),
+        (1, 1, Some(1.0))
+    );
+    assert_eq!(
+        (peer.enemy.games, peer.enemy.wins, peer.enemy.win_rate),
+        (1, 0, Some(0.0))
+    );
+    let guest = before
+        .players
+        .iter()
+        .find(|p| p.guest_puuid.as_deref() == Some("p4"))
+        .unwrap();
+    assert_eq!(guest.ally.win_rate, Some(0.5));
+    assert_eq!(guest.enemy.win_rate, None);
+    assert_eq!(matchups(&app, "p4").await.players.len(), 9);
+    assert!(matchups(&app, "p99").await.players.is_empty());
+    let (candidate, _) = preview(&app, None).await;
+    assert_eq!(matchups(&app, "p1").await, before);
+    publish(&app, &candidate).await;
+    assert_ne!(matchups(&app, "p1").await, before);
+}
+
+#[tokio::test]
+async fn custom_history_filters_before_pagination_and_never_counts_a_match_twice() {
+    let (_tmp, app) = setup();
+    seed(&app).await;
+    let mut classic = game(3);
+    classic.game_type = "CUSTOM_GAME".into();
+    classic.participants[3].game_name = "Sample".into();
+    classic.participants[3].tag_line = "123".into();
+    let mut other = kiwi(2);
+    other.platform_id = "NA1".into();
+    ingest(&app, &[kiwi(2), other, classic, game(4)]).await;
+    ingest(&app, &[kiwi(1)]).await;
+    let list = |q: &str| format!("/api/v2/matches/custom?{q}");
+    let page: CustomMatchesResponse =
+        serde_json::from_value(read(&app, &list("keyword=P&pageSize=2")).await).unwrap();
+    assert_eq!(page.total_matches, 4);
+    assert_eq!(page.matches[0].game_id, 3);
+    assert_eq!(page.matches[0].blue[0], "P1");
+    assert_eq!(page.matches[0].winning_team, Some(100));
+    assert_eq!(page.matches[1].platform_id, "NA1");
+    assert_eq!(
+        read(&app, &list("pageSize=2&page=2")).await["matches"][0]["platformId"],
+        "CN"
+    );
+    for (q, n) in [
+        ("keyword=sample%23123", 1),
+        ("keyword=%25", 0),
+        ("status=archived", 1),
+        ("status=review", 1),
+        ("status=rated", 2),
+        ("keyword=2&status=rated", 2),
+        ("sinceMs=1700006000000", 1),
+    ] {
+        assert_eq!(read(&app, &list(q)).await["totalMatches"], n, "{q}");
+    }
+    let (candidate, _) = preview(&app, None).await;
+    assert_eq!(read(&app, &list("status=rated")).await["totalMatches"], 2);
+    publish(&app, &candidate).await;
+    assert_eq!(read(&app, &list("status=rated")).await["totalMatches"], 3);
 }

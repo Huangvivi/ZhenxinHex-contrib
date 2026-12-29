@@ -4,6 +4,7 @@ pub mod config;
 pub mod db;
 pub mod diagnostics;
 pub mod error;
+mod insights;
 #[cfg(test)]
 mod legacy_balance;
 pub mod legacy_eligibility;

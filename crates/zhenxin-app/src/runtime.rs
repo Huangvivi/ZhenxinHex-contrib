@@ -573,6 +573,27 @@ impl WorkerState {
         });
     }
 
+    // 只报告当前 LCU 登录账号，绝不把全名单同步、录入或房间同行者当成客户端用户。
+    fn report_current_client(&self) {
+        let (Some(client), Some(me)) = (self.client.clone(), self.lcu.summoner.as_ref()) else {
+            return;
+        };
+        if !self.lcu.connected || !zhenxin_core::valid_capture_account(&me.puuid) {
+            return;
+        }
+        let account = zhenxin_core::ClientAccount {
+            puuid: me.puuid.clone(),
+        };
+        let config_gen = self.config_gen;
+        let tx = self.internal_tx.clone();
+        tokio::spawn(async move {
+            // 兼容尚未升级的服务端，标识上报失败不影响既有同步流程。
+            if client.report_client(&account).await.is_ok() {
+                let _ = tx.send(InternalMsg::RefreshRosterOnly { config_gen });
+            }
+        });
+    }
+
     fn spawn_refresh_roster(&mut self) {
         self.roster_req_id = self.roster_req_id.wrapping_add(1);
         let req_id = self.roster_req_id;
@@ -660,6 +681,9 @@ impl WorkerState {
         }
 
         if connected_changed || switched_account {
+            if self.server_connected {
+                self.report_current_client();
+            }
             self.spawn_load_friends();
         }
         if connected_changed {
@@ -1472,6 +1496,50 @@ impl WorkerState {
             AppCommand::SyncSelfMatches => self.spawn_sync_self(),
             AppCommand::SyncRosterMatches => self.spawn_sync_roster(),
             AppCommand::LoadFriends => self.spawn_load_friends(),
+            AppCommand::LoadMatchups {
+                config_gen,
+                req_id,
+                puuid,
+            } => {
+                if config_gen != self.config_gen {
+                    return;
+                }
+                let client = self.client.clone();
+                let tx = self.event_tx.clone();
+                tokio::spawn(async move {
+                    let result = match client {
+                        Some(c) => c.matchups(puuid).await.map_err(|e| e.message),
+                        None => Err("请先连接服务端".into()),
+                    };
+                    let _ = tx.send(AppEvent::MatchupsLoaded {
+                        config_gen,
+                        req_id,
+                        result,
+                    });
+                });
+            }
+            AppCommand::LoadCustomMatches {
+                config_gen,
+                req_id,
+                query,
+            } => {
+                if config_gen != self.config_gen {
+                    return;
+                }
+                let client = self.client.clone();
+                let tx = self.event_tx.clone();
+                tokio::spawn(async move {
+                    let result = match client {
+                        Some(c) => c.custom_matches(&query).await.map_err(|e| e.message),
+                        None => Err("请先连接服务端".into()),
+                    };
+                    let _ = tx.send(AppEvent::CustomMatchesLoaded {
+                        config_gen,
+                        req_id,
+                        result,
+                    });
+                });
+            }
             AppCommand::LoadPlayerRecord {
                 config_gen,
                 req_id,
@@ -2056,6 +2124,7 @@ async fn run_loop(
                         }
                         state.server_probe_in_flight = false;
                         let connected = status.connected;
+                        if connected && !state.server_connected { state.report_current_client(); }
                         state.server_connected = connected;
                         if !connected {
                             state.online_publication = None;
@@ -3226,6 +3295,73 @@ mod tests {
         state.reconnect_probe_backoff_secs = 5;
         assert!(!state.should_trigger_reconnect_probe(base + Duration::from_secs(120)));
         assert_eq!(state.reconnect_probe_backoff_secs, 5);
+    }
+
+    #[tokio::test]
+    async fn insights_loopback_reports_only_the_current_account_and_encodes_filters() {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router = zhenxin_server::router(zhenxin_server::Config {
+            database_path: ":memory:".into(),
+            bind_addr: addr,
+            member_token: "synthetic-test-token".into(),
+            admin_token: "synthetic-admin".into(),
+        })
+        .unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+        let client = ServerClient::loopback(addr);
+        for id in ["login", "other"] {
+            client
+                .create_player(&CreatePlayerRequest {
+                    puuid: id.into(),
+                    platform_id: "CN".into(),
+                    game_name: id.into(),
+                    tag_line: "1".into(),
+                    display_name: id.into(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+        }
+        let (mut worker, _events, mut internal) = synthetic_worker(None);
+        worker.client = Some(client.clone());
+        worker.auto_sync = false;
+        worker.lcu.summoner = Some(SummonerSnapshot {
+            puuid: "login".into(),
+            ..Default::default()
+        });
+        worker.report_current_client();
+        assert!(client.get_roster().await.unwrap().client_puuids.is_empty());
+        worker.lcu.connected = true;
+        worker.report_current_client();
+        let msg = tokio::time::timeout(Duration::from_secs(3), internal.recv())
+            .await
+            .unwrap();
+        assert!(matches!(msg, Some(InternalMsg::RefreshRosterOnly { .. })));
+        let roster = client.get_roster().await.unwrap();
+        assert_eq!(roster.client_puuids, ["login"]);
+        let peers = client.matchups("login".into()).await.unwrap();
+        assert_eq!(peers.run_id, roster.run_id);
+        assert!(peers.players.is_empty());
+        let history = client
+            .custom_matches(&zhenxin_core::CustomMatchQuery {
+                page: 2,
+                page_size: Some(5),
+                status: Some(zhenxin_core::RatingStatus::Review),
+                keyword: "名字#1 &page=9".into(),
+                since_ms: Some(10),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            (history.page, history.page_size, history.total_matches),
+            (2, 5, 0)
+        );
+        server.abort();
     }
 
     #[tokio::test]

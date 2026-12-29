@@ -3,7 +3,7 @@ use crate::{
     config::Config,
     db::{self, Database},
     error::{ApiError, Result},
-    lobby, rating_jobs, rooms, service,
+    insights, lobby, rating_jobs, rooms, service,
 };
 use axum::{
     extract::{DefaultBodyLimit, Path, Query, State},
@@ -51,6 +51,9 @@ pub fn router(config: Config) -> Result<Router> {
         .merge(rooms::routes(db.clone()))
         .route("/auth/whoami", get(whoami))
         .route("/roster", get(roster))
+        .route("/client-accounts/seen", post(client_seen))
+        .route("/matchups", post(matchups))
+        .route("/matches/custom", get(custom_matches))
         .route("/roster/players", post(create))
         .route("/matches/known-ids", post(known))
         .route("/matches/ingest", post(ingest))
@@ -128,6 +131,33 @@ async fn whoami(
 
 async fn roster(State(db): State<Database>) -> Result<Json<RosterResponse>> {
     db.read(db::roster).await.map(Json)
+}
+
+async fn client_seen(
+    State(db): State<Database>,
+    Json(account): Json<ClientAccount>,
+) -> Result<StatusCode> {
+    db.run(move |c| insights::client_seen(c, &account.puuid))
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn matchups(
+    State(db): State<Database>,
+    Json(account): Json<ClientAccount>,
+) -> Result<Json<MatchupsResponse>> {
+    db.read(move |c| insights::matchups(c, &account.puuid))
+        .await
+        .map(Json)
+}
+
+async fn custom_matches(
+    State(db): State<Database>,
+    Query(query): Query<CustomMatchQuery>,
+) -> Result<Json<CustomMatchesResponse>> {
+    db.read(move |c| insights::custom_matches(c, query))
+        .await
+        .map(Json)
 }
 
 async fn create(

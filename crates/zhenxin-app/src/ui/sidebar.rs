@@ -7,10 +7,12 @@ use crate::state::SummonerSnapshot;
 use crate::theme::{DensityMetrics, Palette};
 use crate::ui::badge_pill_sized;
 use crate::views::roster::{
-    delta_display, last_rated_delta, placement_text, visible_standings, win_rate_text,
+    client_badge, delta_display, has_client, last_rated_delta, placement_text, visible_standings,
+    win_rate_text,
 };
 use gpui::component::input::{Input, InputState};
 use gpui::component::scroll::ScrollableElement as _;
+use gpui::component::tooltip::Tooltip;
 use gpui::component::{Icon, IconName};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -116,11 +118,48 @@ fn format_player_subline(p: &PlayerProfile) -> String {
     }
 }
 
+fn player_subline(
+    index: usize,
+    player: &PlayerProfile,
+    clients: &HashSet<String>,
+    palette: Palette,
+    fs: f32,
+) -> Div {
+    let seen = has_client(player, clients);
+    let text = format_player_subline(player);
+    let tip = if seen {
+        "有绑定账号曾通过客户端连接本服"
+    } else {
+        "暂无客户端连接记录，不代表未安装"
+    };
+    let tooltip = format!("{tip}\n{text}");
+    div()
+        .flex()
+        .gap_1()
+        .items_center()
+        .child(
+            div()
+                .id(("rail-client", index))
+                .flex_shrink_0()
+                .tooltip(move |w, cx| Tooltip::new(tooltip.clone()).build(w, cx))
+                .child(client_badge(seen, palette, fs)),
+        )
+        .child(
+            div()
+                .min_w_0()
+                .text_size(px(fs))
+                .text_color(palette.text_muted)
+                .truncate()
+                .child(text),
+        )
+}
+
 /// 渲染可调宽左侧「服务器玩家列表」。
 #[allow(clippy::too_many_arguments)]
 pub fn render_roster_rail(
     width: f32,
     players: &[PlayerProfile],
+    client_puuids: &HashSet<String>,
     lcu_summoner: Option<&SummonerSnapshot>,
     selected_player_id: Option<&str>,
     highlight_selection: bool,
@@ -198,7 +237,6 @@ pub fn render_roster_rail(
         let is_active = highlight_selection && selected_player_id == Some(sp.id.as_str());
         let is_ranked = sp.rating.rank.is_some();
         let pid = sp.id.clone();
-        let sub_text = format_player_subline(sp);
         let score_text = sp.rating.display_score.to_string();
         let avatar = rank_avatar(
             sp.rating.rank,
@@ -273,13 +311,7 @@ pub fn render_roster_rail(
                                             sub_fs,
                                         ))),
                                 )
-                                .child(
-                                    div()
-                                        .text_size(px(sub_fs))
-                                        .text_color(palette.text_muted)
-                                        .truncate()
-                                        .child(sub_text),
-                                ),
+                                .child(player_subline(0, sp, client_puuids, palette, sub_fs)),
                         )
                         .child(
                             div()
@@ -423,7 +455,6 @@ pub fn render_roster_rail(
                 let is_ranked = p.rating.rank.is_some();
                 let pid = p.id.clone();
                 let cb = on_select_player.clone();
-                let sub_text = format_player_subline(p);
                 let score_text = p.rating.display_score.to_string();
                 let avatar = rank_avatar(
                     p.rating.rank,
@@ -483,13 +514,7 @@ pub fn render_roster_rail(
                                     .truncate()
                                     .child(p.display_name.clone()),
                             )
-                            .child(
-                                div()
-                                    .text_size(px(sub_fs))
-                                    .text_color(palette.text_muted)
-                                    .truncate()
-                                    .child(sub_text),
-                            ),
+                            .child(player_subline(idx + 1, p, client_puuids, palette, sub_fs)),
                     )
                     .child(
                         div()

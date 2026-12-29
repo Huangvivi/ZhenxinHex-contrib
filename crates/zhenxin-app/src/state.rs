@@ -17,6 +17,8 @@ use zhenxin_core::{
 pub enum NavTab {
     #[default]
     Record,
+    CustomMatches,
+    Matchups,
     Roster,
     Room,
     Admin,
@@ -27,6 +29,8 @@ impl NavTab {
     pub fn label(self) -> &'static str {
         match self {
             Self::Record => "战绩",
+            Self::CustomMatches => "总战绩",
+            Self::Matchups => "敌友胜率",
             Self::Roster => "排行榜",
             Self::Room => "房间分队",
             Self::Admin => "管理",
@@ -359,6 +363,7 @@ pub struct RosterState {
     pub config: ScoringConfig,
     pub players: Vec<PlayerProfile>,
     pub pending_puuids: HashSet<String>,
+    pub client_puuids: HashSet<String>,
     pub total_matches: usize,
     pub valid_matches: usize,
     #[allow(dead_code)]
@@ -397,6 +402,7 @@ impl RosterState {
         self.roster_revision = resp.roster_revision;
         self.config = resp.config;
         self.players = resp.players;
+        self.client_puuids = resp.client_puuids.into_iter().collect();
         self.pending_puuids = resp.pending_puuids.into_iter().collect();
         self.total_matches = resp.total_matches;
         self.valid_matches = resp.valid_matches;
@@ -1005,6 +1011,16 @@ pub enum AppEvent {
         config_gen: u64,
         error: String,
     },
+    MatchupsLoaded {
+        config_gen: u64,
+        req_id: u64,
+        result: Result<zhenxin_core::MatchupsResponse, String>,
+    },
+    CustomMatchesLoaded {
+        config_gen: u64,
+        req_id: u64,
+        result: Result<zhenxin_core::CustomMatchesResponse, String>,
+    },
     RecordLoaded {
         config_gen: u64,
         req_id: u64,
@@ -1124,6 +1140,16 @@ pub enum AppCommand {
     SyncSelfMatches,
     SyncRosterMatches,
     LoadFriends,
+    LoadMatchups {
+        config_gen: u64,
+        req_id: u64,
+        puuid: String,
+    },
+    LoadCustomMatches {
+        config_gen: u64,
+        req_id: u64,
+        query: zhenxin_core::CustomMatchQuery,
+    },
     LoadPlayerRecord {
         config_gen: u64,
         req_id: u64,
@@ -1532,6 +1558,37 @@ mod tests {
         assert!(room.registration_request("CN").is_err());
         roster.from_offline_cache = true;
         assert!(room.balance_request(&roster).is_err());
+    }
+
+    #[test]
+    fn old_cache_clears_account_tags_and_aliases_mark_only_their_owner() {
+        let player = PlayerProfile {
+            accounts: vec![zhenxin_core::PlayerAccount {
+                puuid: "alt".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut roster = RosterState::default();
+        roster.apply_response(
+            RosterResponse {
+                client_puuids: vec!["alt".into()],
+                ..Default::default()
+            },
+            false,
+        );
+        assert!(crate::views::roster::has_client(
+            &player,
+            &roster.client_puuids
+        ));
+        assert!(!crate::views::roster::has_client(
+            &PlayerProfile::default(),
+            &roster.client_puuids
+        ));
+        let mut old = serde_json::to_value(RosterResponse::default()).unwrap();
+        old.as_object_mut().unwrap().remove("clientPuuids");
+        roster.apply_response(serde_json::from_value(old).unwrap(), true);
+        assert!(roster.client_puuids.is_empty());
     }
 
     #[test]

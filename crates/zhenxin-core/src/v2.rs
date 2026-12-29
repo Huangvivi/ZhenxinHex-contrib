@@ -233,3 +233,73 @@ pub struct DecisionChange {
     pub was_rated: bool,
     pub is_rated: bool,
 }
+
+/// 仅指本机当前登录账号。不能从同步目标或房间成员推断客户端使用情况。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ClientAccount {
+    pub puuid: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MatchupStats {
+    pub games: usize,
+    pub wins: usize,
+    /// 当前登录账号视角，范围 0～1；没有样本时为 null。
+    pub win_rate: Option<f64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlayerMatchup {
+    pub player_id: Option<String>,
+    pub guest_puuid: Option<String>,
+    pub display_name: String,
+    pub ally: MatchupStats,
+    pub enemy: MatchupStats,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MatchupsResponse {
+    pub run_id: String,
+    pub rule_version: String,
+    pub roster_revision: i64,
+    pub players: Vec<PlayerMatchup>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct CustomMatchQuery {
+    pub keyword: String,
+    pub status: Option<RatingStatus>,
+    pub since_ms: Option<i64>,
+    pub page: usize,
+    pub page_size: Option<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomMatchSummary {
+    pub platform_id: String,
+    pub game_id: i64,
+    pub game_creation_ms: i64,
+    pub game_duration: i32,
+    pub game_mode: String,
+    pub status: RatingStatus,
+    pub blue: Vec<String>,
+    pub red: Vec<String>,
+    pub winning_team: Option<i32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomMatchesResponse {
+    pub run_id: String,
+    pub rule_version: String,
+    pub roster_revision: i64,
+    pub total_matches: usize,
+    pub page: usize,
+    pub page_size: usize,
+    pub matches: Vec<CustomMatchSummary>,
+}

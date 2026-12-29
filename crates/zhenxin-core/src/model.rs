@@ -271,6 +271,9 @@ pub struct RosterResponse {
     pub players: Vec<PlayerProfile>,
     #[serde(default)]
     pub pending_puuids: Vec<String>,
+    /// 仅包含正式名单中有客户端连接记录的账号。
+    #[serde(default)]
+    pub client_puuids: Vec<String>,
     pub total_matches: usize,
     pub valid_matches: usize,
     pub updated_at: i64,

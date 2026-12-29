@@ -10,6 +10,7 @@ mod admin_v2;
 mod api;
 mod community;
 mod config;
+mod insights;
 mod overlay;
 mod postgame;
 mod room_session;
@@ -132,6 +133,8 @@ struct ZhenxinApp {
     install_kind: updater::InstallKind,
     roster: RosterState,
     record: RecordViewState,
+    insights: insights::Insights,
+    custom_search: Entity<InputState>,
     room: RoomViewState,
     community: Community,
     overlays: overlay::OverlayManager,
@@ -208,6 +211,19 @@ impl ZhenxinApp {
 
         let search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("搜索玩家昵称 / Riot ID..."));
+        let custom_search = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("玩家 / Riot ID / 对局 ID / 大区 / 模式")
+        });
+        let custom_sub = cx.subscribe_in(
+            &custom_search,
+            window,
+            |this, _, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.search_custom_matches(cx);
+                    cx.notify();
+                }
+            },
+        );
         let add_display_name =
             cx.new(|cx| InputState::new(window, cx).placeholder("显示名（如 小明）"));
         let add_note = cx.new(|cx| InputState::new(window, cx).placeholder("备注（可选）"));
@@ -382,6 +398,8 @@ impl ZhenxinApp {
             install_kind,
             roster: roster_state,
             record: RecordViewState::default(),
+            insights: insights::Insights::default(),
+            custom_search,
             room: RoomViewState::default(),
             community: Community::default(),
             overlays: overlay::OverlayManager::default(),
@@ -418,6 +436,7 @@ impl ZhenxinApp {
             cfg_github_mirror_custom,
             _subscriptions: vec![
                 search_sub,
+                custom_sub,
                 roster_query_sub,
                 admin_query_sub,
                 endpoint_sub,
@@ -619,6 +638,7 @@ impl ZhenxinApp {
                 }
                 self.lcu = status;
                 if account_or_conn_changed {
+                    self.load_matchups();
                     self.reconcile_default_record_player(false);
                 }
                 self.update_tray_tooltip();
@@ -657,6 +677,7 @@ impl ZhenxinApp {
                     if self.roster.publication().is_none() {
                         self.refresh_published_roster();
                     } else {
+                        self.reload_insights();
                         self.reconcile_default_record_player(false);
                         if !self.record.loading_detail && self.record.selected_match.is_none() {
                             if let Some((plat, gid)) = self.record.detail_target.clone() {
@@ -756,6 +777,7 @@ impl ZhenxinApp {
                 if !from_offline_cache && self.server.connected {
                     self.reconcile_default_record_player(changed || recovered);
                     if changed || recovered {
+                        self.reload_insights();
                         if let Some((plat, gid)) = self.record.detail_target.clone() {
                             self.trigger_match_detail_reload(plat, gid);
                         }
@@ -770,6 +792,50 @@ impl ZhenxinApp {
                 self.roster.loading = false;
                 self.roster.error = Some(error);
                 self.use_offline_roster();
+            }
+            AppEvent::MatchupsLoaded {
+                config_gen,
+                req_id,
+                result,
+            } => {
+                if config_gen != self.config_gen || !self.insights.matchups.accepts(req_id) {
+                    return;
+                }
+                if result.as_ref().is_ok_and(|r| {
+                    !self
+                        .roster
+                        .matches_publication(&r.run_id, &r.rule_version, r.roster_revision)
+                }) {
+                    self.use_offline_roster();
+                    self.refresh_published_roster();
+                    return;
+                }
+                self.insights.matchups.finish(result);
+            }
+            AppEvent::CustomMatchesLoaded {
+                config_gen,
+                req_id,
+                result,
+            } => {
+                if config_gen != self.config_gen || !self.insights.history.accepts(req_id) {
+                    return;
+                }
+                if let Ok(r) = &result {
+                    if !self.roster.matches_publication(
+                        &r.run_id,
+                        &r.rule_version,
+                        r.roster_revision,
+                    ) {
+                        self.use_offline_roster();
+                        self.refresh_published_roster();
+                        return;
+                    }
+                    if r.page > 1 && r.matches.is_empty() {
+                        self.load_custom_matches(1);
+                        return;
+                    }
+                }
+                self.insights.history.finish(result);
             }
             AppEvent::RecordLoaded {
                 config_gen,
@@ -1308,7 +1374,7 @@ impl ZhenxinApp {
                                 Some(Instant::now() + Duration::from_secs(TRANSIENT_ERROR_SECS));
                         }
                         NavTab::Roster => self.roster.error = Some(message),
-                        NavTab::Settings => {}
+                        NavTab::Settings | NavTab::Matchups | NavTab::CustomMatches => {}
                     }
                 }
             }
@@ -1317,22 +1383,42 @@ impl ZhenxinApp {
 
     fn clear_record_selection(&mut self) {
         self.record.record_req_id = self.record.record_req_id.wrapping_add(1).max(1);
-        self.record.detail_req_id = self.record.detail_req_id.wrapping_add(1).max(1);
+        self.close_personal_detail();
         self.record.selected_player_id = None;
         self.record.record = None;
         self.record.pending_record_query = None;
         self.record.loaded_record_query = None;
         self.record.champion_filter = None;
         self.record.page = 1;
-        self.record.selected_match = None;
-        self.record.detail_target = None;
-        self.record.detail_dirty = false;
-        self.record.detail_feedback = None;
-        self.record.detail_error = None;
         self.record.loading_record = false;
-        self.record.loading_detail = false;
         self.record.error = None;
         self.record.error_expires_at = None;
+    }
+
+    // 个人战绩的默认选择会随 LCU 或名单变化，不应关闭从总战绩独立打开的详情。
+    fn close_personal_detail(&mut self) {
+        if self.active_tab != NavTab::CustomMatches {
+            self.close_match_detail();
+        }
+    }
+
+    fn select_match(&mut self, platform: String, game_id: i64) {
+        let same = self
+            .record
+            .detail_target
+            .as_ref()
+            .is_some_and(|(p, g)| p == &platform && *g == game_id);
+        if same && !self.record.loading_detail {
+            self.close_match_detail();
+            return;
+        }
+        if !same {
+            self.record.selected_match = None;
+            self.record.detail_feedback = None;
+            self.record.detail_anim_seq = self.record.detail_anim_seq.wrapping_add(1).max(1);
+        }
+        self.record.detail_error = None;
+        self.trigger_match_detail_reload(platform, game_id);
     }
 
     fn trigger_match_detail_reload(&mut self, platform_id: String, game_id: i64) {
@@ -1393,13 +1479,7 @@ impl ZhenxinApp {
                 self.record.selected_player_id = Some(self_id.clone());
                 self.record.champion_filter = None;
                 self.record.page = 1;
-                self.record.detail_req_id = self.record.detail_req_id.wrapping_add(1).max(1);
-                self.record.selected_match = None;
-                self.record.detail_target = None;
-                self.record.detail_dirty = false;
-                self.record.detail_feedback = None;
-                self.record.detail_error = None;
-                self.record.loading_detail = false;
+                self.close_personal_detail();
             }
             if allow_fetch {
                 let not_loaded = self
@@ -1610,13 +1690,7 @@ impl ZhenxinApp {
         if self.record.selected_player_id.as_deref() != Some(id.as_str()) {
             self.record.record = None;
             self.record.loaded_record_query = None;
-            self.record.detail_req_id = self.record.detail_req_id.wrapping_add(1).max(1);
-            self.record.selected_match = None;
-            self.record.detail_target = None;
-            self.record.detail_error = None;
-            self.record.detail_dirty = false;
-            self.record.detail_feedback = None;
-            self.record.loading_detail = false;
+            self.close_personal_detail();
         }
         self.record.selected_player_id = Some(id.clone());
         self.record.champion_filter = champion_id;
@@ -1798,6 +1872,8 @@ impl ZhenxinApp {
     }
 
     fn use_offline_roster(&mut self) {
+        self.insights.matchups.clear();
+        self.insights.history.clear();
         if self.record.loading_record || self.record.loading_detail {
             // 已发出的请求不能在重连后冒充新会话的结果。
             self.record.record_req_id = self.record.record_req_id.wrapping_add(1);
@@ -2062,10 +2138,14 @@ impl ZhenxinApp {
             self.server = ServerStatus::default();
             self.sync = SyncStatus::default();
             self.roster = RosterState::default();
+            self.insights = insights::Insights::default();
+            self.custom_search
+                .update(cx, |input, cx| input.set_value("", window, cx));
             if let Some(resp) = load_roster_cache(&self.cfg.server_url) {
                 self.roster.apply_response(resp, true);
             }
             self.clear_record_selection();
+            self.close_match_detail();
             self.enrolling_puuids.clear();
             self.enrollment_notice = None;
             self.room = RoomViewState::default();
@@ -2669,9 +2749,15 @@ impl Render for ZhenxinApp {
             self.roster.from_offline_cache,
             move |tab, _w, cx| {
                 e_nav.update(cx, |this, cx| {
-                    this.active_tab = tab;
-                    if tab != NavTab::Record {
+                    if this.active_tab != tab {
                         this.close_match_detail();
+                    }
+                    this.active_tab = tab;
+                    if tab == NavTab::CustomMatches {
+                        this.load_custom_matches(this.insights.query.page);
+                    }
+                    if tab == NavTab::Matchups {
+                        this.load_matchups();
                     }
                     if tab == NavTab::Room && this.room.mode == RoomMode::Live {
                         this.request_resolve_live_lobby();
@@ -2736,6 +2822,7 @@ impl Render for ZhenxinApp {
         let rail = sidebar::render_roster_rail(
             rail_width,
             &self.roster.players,
+            &self.roster.client_puuids,
             self.lcu.summoner.as_ref(),
             self.record.selected_player_id.as_deref(),
             matches!(self.active_tab, NavTab::Record | NavTab::Roster),
@@ -2748,6 +2835,7 @@ impl Render for ZhenxinApp {
             density,
             move |pid, _w, cx| {
                 e_rail_sel.update(cx, |this, cx| {
+                    this.close_match_detail();
                     this.user_picked_player = true;
                     this.active_tab = NavTab::Record;
                     this.request_player_record(pid, None, 1, false);
@@ -2756,6 +2844,7 @@ impl Render for ZhenxinApp {
             },
             move |pid, _w, cx| {
                 e_rail_self.update(cx, |this, cx| {
+                    this.close_match_detail();
                     this.user_picked_player = false;
                     this.active_tab = NavTab::Record;
                     this.request_player_record(pid, None, 1, false);
@@ -2788,6 +2877,7 @@ impl Render for ZhenxinApp {
             dock_width,
             self.dock_tab,
             &self.room,
+            &self.insights,
             &self.roster.players,
             &self.friends,
             self.friends_loading,
@@ -2908,6 +2998,7 @@ impl Render for ZhenxinApp {
                 let e11 = entity.clone();
                 record::render_record_view(
                     &self.record,
+                    &self.insights,
                     &self.icon_cache,
                     &self.asset_catalog,
                     &self.roster.players,
@@ -2953,21 +3044,7 @@ impl Render for ZhenxinApp {
                         }),
                         on_select_match: Rc::new(move |plat, gid, _w, cx| {
                             e4.update(cx, |this, cx| {
-                                let same_target = this.record.detail_target.as_ref()
-                                    == Some(&(plat.clone(), gid));
-                                if same_target && !this.record.loading_detail {
-                                    this.close_match_detail();
-                                    cx.notify();
-                                    return;
-                                }
-                                if !same_target {
-                                    this.record.selected_match = None;
-                                    this.record.detail_feedback = None;
-                                    this.record.detail_anim_seq =
-                                        this.record.detail_anim_seq.wrapping_add(1).max(1);
-                                }
-                                this.record.detail_error = None;
-                                this.trigger_match_detail_reload(plat, gid);
+                                this.select_match(plat, gid);
                                 cx.notify();
                             });
                         }),
@@ -3093,6 +3170,8 @@ impl Render for ZhenxinApp {
                     },
                 )
             }
+            NavTab::Matchups => self.render_matchups(palette, density, cx),
+            NavTab::CustomMatches => self.render_custom_matches(palette, density, cx),
             NavTab::Admin => self.render_admin_v2(palette, density, cx),
             NavTab::Room => {
                 let e1 = entity.clone();
@@ -3113,6 +3192,7 @@ impl Render for ZhenxinApp {
                 let e_register = entity.clone();
                 let e_publish = entity.clone();
                 room::render_room_view(
+                    &self.insights,
                     &self.room,
                     &self.roster,
                     can_add_member,
@@ -3522,7 +3602,7 @@ impl Render for ZhenxinApp {
             .size_0()
         });
 
-        let detail_open = self.active_tab == NavTab::Record
+        let detail_open = matches!(self.active_tab, NavTab::Record | NavTab::CustomMatches)
             && (self.record.detail_target.is_some()
                 || self.record.selected_match.is_some()
                 || self.record.loading_detail

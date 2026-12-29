@@ -46,6 +46,7 @@ pub struct RecordCallbacks {
 #[allow(clippy::too_many_arguments)]
 pub fn render_record_view(
     state: &RecordViewState,
+    insights: &crate::insights::Insights,
     icon_cache: &HashMap<String, Arc<RenderImage>>,
     catalog: &GameAssetCatalog,
     roster_players: &[PlayerProfile],
@@ -197,6 +198,29 @@ pub fn render_record_view(
         cb.on_sync_self.clone(),
         cb.on_filter_champion.clone(),
     ));
+    if let Some(me) =
+        lcu_summoner.filter(|me| !record.player.accounts.iter().any(|a| a.puuid == me.puuid))
+    {
+        let mut line = card(palette, density)
+            .py_2()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .text_size(px(density.fs_sm))
+            .text_color(palette.text_secondary)
+            .child(format!("敌友胜率 · 我的账号：{}", me.full_name()));
+        line = if let Some(peer) = insights.peer(&record.player.id, true) {
+            line.child(super::insights::matchup_line(peer, palette, density))
+        } else if insights.matchups.data.is_some() {
+            line.child("暂无共同计分局")
+        } else if insights.matchups.loading {
+            line.child("正在加载…")
+        } else {
+            line.child("暂无数据")
+        };
+        root = root.child(line);
+    }
     root = root.child(render_match_list(
         state,
         record,

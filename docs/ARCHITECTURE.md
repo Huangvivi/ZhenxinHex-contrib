@@ -26,7 +26,7 @@ flowchart LR
 | `zhenxin-core` | 前后端共享 DTO、枚举、采集证据、房间协议、七项荣誉计算和账号格式校验 | `serde` |
 | `zhenxin-lcu` | 读取 Windows `LeagueClientUx.exe` 命令行与 lockfile 凭据（非 Windows 为 stub）；封装纯 HTTP LCU 接口（Riot ID 控制字符清洗、`alias/lookup` 查询、好友列表、实时房间和 `playerAugment1..6` 海克斯采集）；维护 LCU 与 Data Dragon / Community Dragon 混合资源目录（`GameAssetCatalog`）及图标缓存 | `reqwest`（rustls）、`moka`、`regex`、`ntapi`/`winapi`（Windows） |
 | `zhenxin-server` | REST API 路由、双 Token 鉴权中间件、SQLite WAL 事务、资格判定、贡献与能力重放、排名、分组、候选发布、内存共享房间与容器化部署 | `axum 0.8`、`rusqlite`（bundled）、`subtle`、`tower-http` |
-| `zhenxin-app` | GPUI 原生桌面壳层（顶栏舒适 `48 px` / 紧凑 `42 px`、左置侧栏开关、更新入口、可拖拽调宽/折叠的左花名册栏与右联动抽屉、底栏舒适 `30 px` / 紧凑 `26 px`）、4 个常规主视图、独立管理模块、主舞台对局详情、跟随系统/深/浅外观、6 组强调色预设、舒适/紧凑密度、独立浮窗、赛后战报、Windows 系统托盘、本地配置与离线名单缓存 | `gpui-kit 1.1.0`、`tray-icon 0.29`、`image`、`raw-window-handle`、`winapi`（Windows）、`winresource` |
+| `zhenxin-app` | GPUI 原生桌面壳层（顶栏舒适 `48 px` / 紧凑 `42 px`、左置侧栏开关、更新入口、可拖拽调宽/折叠的左花名册栏与右联动抽屉、底栏舒适 `30 px` / 紧凑 `26 px`）、6 个常规主视图、独立管理模块、主舞台对局详情、跟随系统/深/浅外观、6 组强调色预设、舒适/紧凑密度、独立浮窗、赛后战报、Windows 系统托盘、本地配置与离线名单缓存 | `gpui-kit 1.1.0`、`tray-icon 0.29`、`image`、`raw-window-handle`、`winapi`（Windows）、`winresource` |
 
 ## 2. 数据库设计（SQLite WAL）
 
@@ -52,6 +52,8 @@ V2 使用 [002_rating_v2.sql](../crates/zhenxin-server/migrations/002_rating_v2.
 | 结果 | 资格决定、贡献和奖章、能力事件、能力快照、榜单；事件按批次、平台、对局和参赛槽位唯一 |
 | 发布 | 生效批次指针、变更及操作审计；失败不覆盖当前结果 |
 
+[003_client_accounts.sql](../crates/zhenxin-server/migrations/003_client_accounts.sql) 在同一启动事务中创建 `client_accounts`（仅保存曾上报的 `puuid`）与自定义对局时间索引。连接记录与房间会话无关，不触发入册、计分、身份修订或批次发布。`GET /roster` 的 `clientPuuids` 只返回正式名单绑定账号与连接记录的交集；旧响应或快照缺少该字段时视为未确认。
+
 每场计分局必须有一条资格决定和十条能力事件。按批次保留赛前/赛后 `μ`、`σ`、展示分及涨跌、预测胜率、均衡/历史/重复系数、两项权重和残差、贡献分项、数据质量、状态与原因。榜单、趋势、战绩和分组应引用同一生效批次，不拼接候选结果。
 
 ## 3. 采集、身份与业务接口
@@ -61,6 +63,9 @@ V2 使用 [002_rating_v2.sql](../crates/zhenxin-server/migrations/002_rating_v2.
 | 调用方 | 方法与相对路径 | 数据流 |
 | --- | --- | --- |
 | 成员 | `GET /auth/whoami`、`GET /roster`、`POST /roster/players` | 角色、正式排名、定级和主动录入 |
+| 成员 | `POST /client-accounts/seen` | 请求体为当前登录账号的 `puuid`，重复上报幂等，成功返回 `204` |
+| 成员 | `POST /matchups` | 以请求体中的 `puuid` 为视角，返回正式批次的同队与对阵统计 |
+| 成员 | `GET /matches/custom` | 全服自定义对局分页、阵容、赛果与计分状态 |
 | 成员 | `POST /matches/known-ids`、`POST /matches/ingest` | 查询已收录和待补传项目，按平台和对局去重，限制重复补传 |
 | 成员 | `GET /players/{id}/record`、`GET /matches/{platform}/{gameId}` | 战绩、趋势、资格原因、奖章及评分解释 |
 | 成员 | `POST /lobby/resolve`、`POST /lobby/balance` | 解析账号身份，传入房间及约束，取回预测和分组 |
@@ -77,6 +82,10 @@ V2 使用 [002_rating_v2.sql](../crates/zhenxin-server/migrations/002_rating_v2.
 | 管理员 | `POST /admin/rating-runs/{id}/publish`、`POST /admin/rating-runs/{id}/rollback` | 校验并发布，或发起回退 |
 
 采集端标明版本和字段可用性。服务端跳过重复战报，对同一场缺失字段最多请求 3 次补传。可靠值相互矛盾时，服务端保留原战报并送审。管理员确认或排除并发布后，只关闭提交决定时已记录的冲突。恢复自动判定不会关闭冲突。服务端忽略客户端提交的正式分数、排名或权重。
+
+`insights.rs` 在一次读事务内取正式批次和查询结果。敌友统计只查当前账号参加的正式能力事件，排除已纠正为他人的借号局。对方按实际参赛主体合并多账号，普通访客按账号关联，临时访客不关联到借出的账号。同队与对阵均取登录账号的胜负；`winRate` 在 0～1 之间，无样本返回 `null`。统计只用于展示，客户端按请求序号、配置和发布版本丢弃旧结果，切号或断开时清空敌友数据。
+
+总战绩以 `gameType=CUSTOM_GAME` 为准，不要求 `rated=1`。`keyword` 按玩家名、战报 Riot ID、对局 ID、模式或大区做字面子串查询；可叠加 `status`（`rated`、`review`、`archived`）和 `sinceMs`（含起点）。按开局时间、对局 ID、大区倒序，`page` 从 1 开始，`pageSize` 默认 20、最多 100。详情仍使用原单场接口，不读取候选结果。
 
 战绩统计用 `sampleCounts` 说明各项有效场次。KDA 的分子和分母只取击杀、死亡和助攻都可用的对局。某项没有有效样本时显示 `—`，有样本且值为零时显示零。V1 没有分项样本数，沿用旧聚合口径。
 
@@ -119,8 +128,8 @@ V2 使用 [002_rating_v2.sql](../crates/zhenxin-server/migrations/002_rating_v2.
 ## 7. GPUI 桌面壳层与并发模型
 
 - **窗口布局**：
-  - 顶栏（`ui/titlebar.rs`）：融合无边框 `TitleBar`，舒适高 `48 px`、紧凑高 `42 px`。左侧依次是 Logo、应用名（离线时显示“离线快照”徽章）、左侧栏折叠开关和主导航标签（战绩 / 名单榜 / 均衡分组 / 管理 [仅管理员密钥校验通过后显示] / 设置）；右侧依次是更新入口、右侧抽屉折叠开关和外观切换。
-  - 左侧花名册栏（`ui/sidebar.rs`）：支持拖拽调宽和折叠，默认 `236 px`，范围 `188 px～360 px`。顶部内置搜索框并置顶本机账号，主体展示排名列表。
+  - 顶栏（`ui/titlebar.rs`）：融合无边框 `TitleBar`，舒适高 `48 px`、紧凑高 `42 px`。左侧依次是 Logo、应用名（离线时显示“离线快照”徽章）、左侧栏折叠开关和主导航标签（战绩 / 总战绩 / 敌友胜率 / 排行榜 / 房间分队 / 管理 [仅管理员密钥校验通过后显示] / 设置）；右侧依次是更新入口、右侧抽屉折叠开关和外观切换。
+  - 左侧花名册栏（`ui/sidebar.rs`）：支持拖拽调宽和折叠，默认 `236 px`，范围 `188 px～360 px`。顶部内置搜索框并置顶本机账号，主体展示排名和客户端连接标识。
   - 中央主舞台：最小宽度 `420 px`，支持滚动。战绩页默认锁定本机账号，并在主舞台展开宽屏对局详情。界面支持跟随系统、深色和浅色模式，内置 6 组强调色预设，提供舒适与紧凑两档显示密度。
   - 右侧多态联动抽屉（`ui/dock.rs`）：支持拖拽调宽和折叠，默认 `268 px`，范围 `220 px～480 px`。提供“房间”和“好友”两个页签。
   - 底部状态栏（`ui/statusbar.rs`）：舒适高 `30 px`、紧凑高 `26 px`，分三区展示 LCU 阶段、同步进度、服务端状态与角色徽章。
