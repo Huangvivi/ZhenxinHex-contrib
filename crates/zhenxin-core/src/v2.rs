@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 pub const API_VERSION: u32 = 2;
+pub const LEGACY_SNAPSHOT_UNSUPPORTED: &str = "LEGACY_SNAPSHOT_UNSUPPORTED";
 
 #[derive(Debug, Default, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

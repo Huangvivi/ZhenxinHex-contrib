@@ -160,7 +160,7 @@ impl ZhenxinApp {
             return root.child(message("请先连接服务端并刷新名单。", p, d));
         }
         if let Some(error) = &data.error {
-            return root.child(message(error, p, d));
+            return root.child(message(&error.message, p, d));
         }
         let Some(response) = &data.data else {
             return root.child(message(
@@ -426,7 +426,7 @@ impl ZhenxinApp {
             return root.child(message("请先连接服务端并刷新名单。", p, d));
         }
         if let Some(error) = &data.error {
-            return root.child(message(error, p, d));
+            return root.child(message(&error.message, p, d));
         }
         let Some(response) = &data.data else {
             return root.child(message("正在查询自定义战绩…", p, d));

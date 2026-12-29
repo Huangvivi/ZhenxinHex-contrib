@@ -762,7 +762,6 @@ impl ZhenxinApp {
                     self.record.loading_detail = false;
                     self.record.loading_record = false;
                     self.record.detail_dirty = false;
-                    self.record.detail_feedback = None;
                     self.invalidate_room_scores();
                     self.room
                         .selected_offline_ids
@@ -1325,8 +1324,8 @@ impl ZhenxinApp {
 
     fn apply_feedback(&mut self, scope: FeedbackScope, ok: bool, message: String) {
         match scope {
-            FeedbackScope::RecordDetail(req_id) => {
-                self.record.apply_detail_feedback(req_id, ok, message);
+            FeedbackScope::RecordDetail(session_id) => {
+                self.record.apply_detail_feedback(session_id, ok, message);
             }
             FeedbackScope::Admin => {
                 self.admin_feedback = Some((ok, message));
@@ -1414,8 +1413,7 @@ impl ZhenxinApp {
         }
         if !same {
             self.record.selected_match = None;
-            self.record.detail_feedback = None;
-            self.record.detail_anim_seq = self.record.detail_anim_seq.wrapping_add(1).max(1);
+            self.record.change_detail_session();
         }
         self.record.detail_error = None;
         self.trigger_match_detail_reload(platform, game_id);
@@ -1837,7 +1835,6 @@ impl ZhenxinApp {
                     self.report = None;
                     self.active_tab = NavTab::Record;
                     self.close_match_detail();
-                    self.record.detail_anim_seq = self.record.detail_anim_seq.wrapping_add(1);
                     self.trigger_match_detail_reload(platform, id);
                     tray::restore_window_from_tray(window);
                 }
@@ -2180,7 +2177,7 @@ impl ZhenxinApp {
         self.record.detail_target = None;
         self.record.selected_match = None;
         self.record.detail_dirty = false;
-        self.record.detail_feedback = None;
+        self.record.change_detail_session();
         self.record.detail_error = None;
         self.record.loading_detail = false;
     }
@@ -2665,7 +2662,7 @@ impl ZhenxinApp {
         };
         self.record.detail_feedback = None;
         self.runtime.send(AppCommand::CreatePlayer {
-            scope: FeedbackScope::RecordDetail(self.record.detail_req_id),
+            scope: FeedbackScope::RecordDetail(self.record.detail_session_id),
             display_name,
             note: None,
             puuid: target.puuid,
@@ -3622,7 +3619,7 @@ impl Render for ZhenxinApp {
             } else {
                 max_drawer_w
             };
-            let anim_seq = self.record.detail_anim_seq as usize;
+            let anim_seq = self.record.detail_session_id as usize;
             let e_close_btn = entity.clone();
             let e_close_bg = entity.clone();
             let e_close_esc = entity.clone();

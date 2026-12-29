@@ -1113,6 +1113,7 @@ async fn v1_bootstrap_is_idempotent_and_only_an_explicit_publication_replaces_th
         400,
     )
     .await;
+    assert_eq!(unavailable["code"], LEGACY_SNAPSHOT_UNSUPPORTED);
     assert!(unavailable["error"]
         .as_str()
         .unwrap()
@@ -1990,6 +1991,90 @@ async fn custom_history_only_searches_and_displays_published_guest_identities() 
 }
 
 #[tokio::test]
+async fn custom_history_preserves_corrected_guest_without_rated_samples() {
+    let (_tmp, app) = setup();
+    seed(&app).await;
+    let mut first = kiwi(1);
+    first.participants[3].game_name = "Visitor".into();
+    first.participants[3].tag_line = "123".into();
+    let mut second = kiwi(2);
+    second.participants[3].puuid = "p14".into();
+    second.participants[3].game_name = "Lender".into();
+    let mut third = kiwi(3);
+    third.participants[3].game_name = "SomeoneElse".into();
+    assert_eq!(ingest(&app, &[first, second, third]).await.valid_custom, 3);
+    for (id, subject) in [(2, "guest:p4"), (3, "temporary")] {
+        call(
+            &app,
+            "PUT",
+            &format!("/api/v2/admin/matches/CN/{id}/participants/4/identity"),
+            "admin",
+            json!({"subjectId":subject,"reason":"核实本局借号"}),
+            200,
+        )
+        .await;
+    }
+    for id in 1..=3 {
+        call(
+            &app,
+            "PATCH",
+            &format!("/api/v2/admin/matches/CN/{id}/decision"),
+            "admin",
+            json!({"manualOverride":false,"reason":"只留作复盘"}),
+            200,
+        )
+        .await;
+    }
+    let (id, diff) = preview(&app, None).await;
+    assert_eq!(diff.after_matches, 0);
+    let visitor = "/api/v2/matches/custom?keyword=visitor%23123";
+    assert_eq!(read(&app, visitor).await["totalMatches"], 1);
+    publish(&app, &id).await;
+    assert!(matchups(&app, "p4").await.players.is_empty());
+    let history = read(&app, visitor).await;
+    assert_eq!(history["totalMatches"], 2);
+    assert_eq!(history["matches"][0]["gameId"], 2);
+    assert_eq!(history["matches"][0]["blue"][3], "Visitor#123");
+    for name in ["Lender", "SomeoneElse"] {
+        assert_eq!(
+            read(&app, &format!("/api/v2/matches/custom?keyword={name}")).await["totalMatches"],
+            0
+        );
+    }
+    // 补录本身有公开战报，但不能在审核前改写已纠正槽位的访客名。
+    let mut latest = kiwi(5);
+    latest.participants[3].puuid = "p15".into();
+    assert_eq!(ingest(&app, &[latest]).await.valid_custom, 1);
+    let mut pending = kiwi(4);
+    pending.participants[3].game_name = "PendingName".into();
+    assert_eq!(ingest(&app, &[pending]).await.pending_review, 1);
+    assert_eq!(read(&app, visitor).await["totalMatches"], 2);
+    assert_eq!(
+        read(&app, "/api/v2/matches/custom?keyword=PendingName").await["totalMatches"],
+        1
+    );
+}
+
+#[tokio::test]
+async fn custom_search_uses_visible_fallback_names_and_no_empty_riot_id() {
+    let (_tmp, app) = setup();
+    let mut game = kiwi(1);
+    game.participants[1].game_name = "NoTag".into();
+    ingest(&app, &[game]).await;
+    assert_eq!(
+        read(&app, "/api/v2/matches/custom?keyword=%23").await["totalMatches"],
+        0
+    );
+    let history = read(
+        &app,
+        "/api/v2/matches/custom?keyword=%E8%AE%BF%E5%AE%A2%201",
+    )
+    .await;
+    assert_eq!(history["matches"][0]["blue"][0], "访客 1");
+    assert_eq!(history["matches"][0]["blue"][1], "NoTag");
+}
+
+#[tokio::test]
 async fn custom_history_retains_other_teams_and_requires_consistent_win_evidence() {
     let (_tmp, app) = setup();
     let mut missing = kiwi(1);
@@ -2018,17 +2103,18 @@ async fn custom_history_retains_other_teams_and_requires_consistent_win_evidence
 }
 
 #[tokio::test]
-async fn debug_request_spans_omit_custom_search_terms_and_account_paths() {
+async fn trace_logs_omit_keywords_account_paths_and_rejected_parameters() {
     use std::io::{Read, Seek};
-    use tracing_subscriber::fmt::format::FmtSpan;
+    use tracing_subscriber::{filter::filter_fn, fmt::format::FmtSpan, prelude::*};
 
     let (_tmp, app) = setup();
     let mut log = tempfile::tempfile().unwrap();
     let subscriber = tracing_subscriber::fmt()
-        .with_max_level(tracing::Level::DEBUG)
+        .with_env_filter("trace,axum::rejection=trace")
         .with_span_events(FmtSpan::NEW)
         .with_writer(std::sync::Mutex::new(log.try_clone().unwrap()))
-        .finish();
+        .finish()
+        .with(filter_fn(zhenxin_server::safe_log_metadata));
     let _guard = tracing::subscriber::set_default(subscriber);
     read(&app, "/api/v2/matches/custom?keyword=SyntheticName%23123").await;
     call(
@@ -2040,9 +2126,30 @@ async fn debug_request_spans_omit_custom_search_terms_and_account_paths() {
         404,
     )
     .await;
+    for uri in [
+        "/api/v2/matches/custom?status=SyntheticStatus",
+        "/api/v2/matches/CN/SyntheticGameId",
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(uri)
+                    .header("authorization", "Bearer member")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 400);
+    }
     log.rewind().unwrap();
     let mut text = String::new();
     log.read_to_string(&mut text).unwrap();
     assert!(text.contains("/matches/custom"));
-    assert!(!text.contains("keyword") && !text.contains("Synthetic"));
+    assert!(
+        !text.contains("keyword")
+            && !text.contains("Synthetic")
+            && !text.contains("rejecting request")
+    );
 }

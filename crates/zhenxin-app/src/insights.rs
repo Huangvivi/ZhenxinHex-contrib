@@ -1,12 +1,12 @@
 //! 两个列表独立校验请求号。敌友统计在切号时立即撤销，总战绩不依赖 LCU。
-use crate::{state::RosterState, AppCommand, NavTab, ZhenxinApp};
+use crate::{api::ApiError, state::RosterState, AppCommand, NavTab, ZhenxinApp};
 use zhenxin_core::{CustomMatchQuery, CustomMatchesResponse, MatchupsResponse, PlayerMatchup};
 
 pub struct Load<T> {
     req_id: u64,
     pub loading: bool,
     pub data: Option<T>,
-    pub error: Option<String>,
+    pub error: Option<ApiError>,
 }
 
 impl<T> Default for Load<T> {
@@ -38,11 +38,11 @@ impl<T> Load<T> {
         self.loading && id == self.req_id
     }
 
-    pub fn finish(&mut self, result: Result<T, String>) {
+    pub fn finish(&mut self, result: Result<T, ApiError>) {
         self.loading = false;
         match result {
             Ok(data) => self.data = Some(data),
-            Err(message) => self.error = Some(message),
+            Err(error) => self.error = Some(error),
         }
     }
 }
@@ -62,22 +62,37 @@ impl Insights {
         self.query.since_ms = self.days.map(|n| now_ms - n * 86_400_000);
     }
 
-    // 方案可能早于最近一次发布。只使用其账号映射，按与统计同批次的正式名单重新找人。
-    pub fn peer_for_account(&self, roster: &RosterState, puuid: &str) -> Option<&PlayerMatchup> {
-        let data = self.matchups.data.as_ref()?;
-        if !roster.matches_publication(&data.run_id, &data.rule_version, data.roster_revision)
-            || !zhenxin_core::valid_capture_account(puuid)
-        {
-            return None;
-        }
-        match roster
+    // 旧方案只提供账号和兜底名。行标题和胜率必须按同一个当前主体解析。
+    pub fn board_identity<'a>(
+        &'a self,
+        roster: &'a RosterState,
+        account: Option<&str>,
+        plan_name: &'a str,
+    ) -> (&'a str, Option<&'a PlayerMatchup>) {
+        let Some(puuid) = account.filter(|id| zhenxin_core::valid_capture_account(id)) else {
+            return (plan_name, None);
+        };
+        let current = self.matchups.data.as_ref().is_some_and(|data| {
+            roster.matches_publication(&data.run_id, &data.rule_version, data.roster_revision)
+        });
+        if let Some(player) = roster
             .players
             .iter()
             .find(|p| p.accounts.iter().any(|a| a.puuid == puuid))
         {
-            Some(player) => self.peer(&player.id, true),
-            None => self.peer(puuid, false),
+            let peer = if current {
+                self.peer(&player.id, true)
+            } else {
+                None
+            };
+            return (&player.display_name, peer);
         }
+        let peer = if current {
+            self.peer(puuid, false)
+        } else {
+            None
+        };
+        (peer.map_or(plan_name, |p| p.display_name.as_str()), peer)
     }
 
     pub fn peer(&self, key: &str, member: bool) -> Option<&PlayerMatchup> {
@@ -173,6 +188,7 @@ mod tests {
             roster_revision: 2,
             players: vec![zhenxin_core::PlayerProfile {
                 id: "member".into(),
+                display_name: "已入册".into(),
                 accounts: vec![zhenxin_core::PlayerAccount {
                     puuid: "old-guest".into(),
                     ..Default::default()
@@ -193,15 +209,21 @@ mod tests {
                 enemy: Default::default(),
             }],
         }));
-        assert_eq!(
-            insights
-                .peer_for_account(&roster, "old-guest")
-                .unwrap()
-                .display_name,
-            "已入册"
-        );
+        for plan_name in ["旧访客名", "原账号主人"] {
+            let (name, peer) = insights.board_identity(&roster, Some("old-guest"), plan_name);
+            assert_eq!(name, "已入册");
+            assert_eq!(peer.unwrap().player_id.as_deref(), Some("member"));
+        }
         roster.roster_revision += 1;
-        assert!(insights.peer_for_account(&roster, "old-guest").is_none());
+        roster.players[0].display_name = "新名称".into();
+        assert_eq!(
+            insights.board_identity(&roster, Some("old-guest"), "旧名"),
+            ("新名称", None)
+        );
+        assert_eq!(
+            insights.board_identity(&roster, None, "旧名"),
+            ("旧名", None)
+        );
     }
 
     #[test]

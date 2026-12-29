@@ -20,3 +20,8 @@ mod stats;
 
 pub use config::Config;
 pub use routes::router;
+
+/// Axum 的提取器拒绝事件包含原始参数。独立于 RUST_LOG，避免 TRACE 重新开启这些事件。
+pub fn safe_log_metadata(metadata: &tracing::Metadata<'_>) -> bool {
+    metadata.target() != "axum::rejection"
+}

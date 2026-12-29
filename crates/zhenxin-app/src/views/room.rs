@@ -498,6 +498,11 @@ fn render_board(
                                         .child(title),
                                 )
                                 .children(team.members.iter().map(|m| {
+                                    let (name, peer) = insights.board_identity(
+                                        roster,
+                                        board.accounts.get(&m.id).map(String::as_str),
+                                        &m.name,
+                                    );
                                     let actual = board.positions.get(&m.id).map(String::as_str);
                                     let mine = !board.my_key.is_empty() && board.my_key == m.id;
                                     let color = match actual {
@@ -526,7 +531,7 @@ fn render_board(
                                                 } else {
                                                     palette.text_primary
                                                 })
-                                                .child(m.name.clone()),
+                                                .child(name.to_owned()),
                                         )
                                         .when(mine, |el| {
                                             el.child(badge_pill_sized(
@@ -543,14 +548,7 @@ fn render_board(
                                                 .text_color(color)
                                                 .child(format!("实际：{}", position_label(actual))),
                                         );
-                                    with_matchup(
-                                        row,
-                                        board.accounts.get(&m.id).and_then(|puuid| {
-                                            insights.peer_for_account(roster, puuid)
-                                        }),
-                                        palette,
-                                        density,
-                                    )
+                                    with_matchup(row, peer, palette, density)
                                 }))
                         }),
                 ),

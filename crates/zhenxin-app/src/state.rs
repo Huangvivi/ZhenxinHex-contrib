@@ -435,7 +435,8 @@ pub struct RecordViewState {
     pub page_size: usize,
     pub selected_match: Option<MatchDetailResponse>,
     pub detail_req_id: u64,
-    pub detail_anim_seq: u64,
+    /// 同一抽屉刷新只更新请求号；切换对局、关闭时才刷新会话号。
+    pub detail_session_id: u64,
     pub detail_target: Option<(String, i64)>,
     pub detail_dirty: bool,
     pub detail_feedback: Option<(bool, String)>,
@@ -461,7 +462,7 @@ impl Default for RecordViewState {
             page_size: 15,
             selected_match: None,
             detail_req_id: 0,
-            detail_anim_seq: 0,
+            detail_session_id: 0,
             detail_target: None,
             detail_dirty: false,
             detail_feedback: None,
@@ -475,8 +476,13 @@ impl Default for RecordViewState {
 }
 
 impl RecordViewState {
-    pub fn apply_detail_feedback(&mut self, req_id: u64, ok: bool, message: String) {
-        if self.detail_target.is_some() && self.detail_req_id == req_id {
+    pub fn change_detail_session(&mut self) {
+        self.detail_session_id = self.detail_session_id.wrapping_add(1).max(1);
+        self.detail_feedback = None;
+    }
+
+    pub fn apply_detail_feedback(&mut self, session_id: u64, ok: bool, message: String) {
+        if self.detail_target.is_some() && self.detail_session_id == session_id {
             self.detail_feedback = Some((ok, message));
         }
     }
@@ -1028,12 +1034,12 @@ pub enum AppEvent {
     MatchupsLoaded {
         config_gen: u64,
         req_id: u64,
-        result: Result<zhenxin_core::MatchupsResponse, String>,
+        result: Result<zhenxin_core::MatchupsResponse, crate::api::ApiError>,
     },
     CustomMatchesLoaded {
         config_gen: u64,
         req_id: u64,
-        result: Result<zhenxin_core::CustomMatchesResponse, String>,
+        result: Result<zhenxin_core::CustomMatchesResponse, crate::api::ApiError>,
     },
     RecordLoaded {
         config_gen: u64,
@@ -1278,10 +1284,15 @@ mod tests {
             detail_req_id: 3,
             ..Default::default()
         };
-        record.apply_detail_feedback(1, true, "旧对局".into());
-        assert!(record.detail_feedback.is_none());
-        record.apply_detail_feedback(3, false, "本局".into());
+        record.change_detail_session();
+        let session = record.detail_session_id;
+        record.detail_req_id += 1; // 后台同步重载同一局。
+        record.apply_detail_feedback(session, false, "本局".into());
         assert_eq!(record.detail_feedback, Some((false, "本局".into())));
+        record.change_detail_session();
+        record.detail_target = Some(("CN".into(), 3));
+        record.apply_detail_feedback(session, true, "旧对局".into());
+        assert!(record.detail_feedback.is_none());
     }
 
     #[test]

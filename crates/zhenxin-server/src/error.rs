@@ -21,6 +21,8 @@ pub enum ApiError {
     Missing,
     #[error("{0}")]
     Bad(String),
+    #[error("当前为 V1 只读快照，发布 V2 后可查看敌友胜率")]
+    LegacySnapshotUnsupported,
     #[error("名称或账号已存在，或数据约束冲突")]
     Conflict,
     #[error("{0}")]
@@ -42,7 +44,7 @@ impl IntoResponse for ApiError {
             Self::Forbidden | Self::RoomSession | Self::RoomPermission => StatusCode::FORBIDDEN,
             Self::RoomCapacity => StatusCode::TOO_MANY_REQUESTS,
             Self::Missing => StatusCode::NOT_FOUND,
-            Self::Bad(_) => StatusCode::BAD_REQUEST,
+            Self::Bad(_) | Self::LegacySnapshotUnsupported => StatusCode::BAD_REQUEST,
             Self::Conflict | Self::ConflictMsg(_) => StatusCode::CONFLICT,
             Self::Sql(e)
                 if e.sqlite_error_code() == Some(rusqlite::ErrorCode::ConstraintViolation) =>
@@ -58,6 +60,9 @@ impl IntoResponse for ApiError {
             self.to_string()
         };
         let body = match self {
+            Self::LegacySnapshotUnsupported => {
+                json!({"error":message,"code":zhenxin_core::LEGACY_SNAPSHOT_UNSUPPORTED})
+            }
             Self::RoomSession => json!({"error":message,"code":"ROOM_SESSION_INVALID"}),
             Self::RoomPermission => json!({"error":message,"code":"ROOM_PERMISSION_DENIED"}),
             _ => json!({"error":message}),

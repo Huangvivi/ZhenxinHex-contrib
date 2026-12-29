@@ -215,7 +215,7 @@ pub fn render_record_view(
         } else if insights.matchups.data.is_some() {
             line.child("暂无共同计分局")
         } else if let Some(error) = &insights.matchups.error {
-            line.child(error.clone())
+            line.child(error.message.clone())
         } else if insights.matchups.loading {
             line.child("正在加载…")
         } else {

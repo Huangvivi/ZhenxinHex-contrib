@@ -58,9 +58,7 @@ pub fn matchups(db: &Connection, puuid: &str) -> Result<MatchupsResponse> {
     check_account(puuid)?;
     let current = db::active(db)?;
     if current.rule == crate::publication::LEGACY {
-        return Err(ApiError::Bad(
-            "当前为 V1 只读快照，发布 V2 后可查看敌友胜率".into(),
-        ));
+        return Err(ApiError::LegacySnapshotUnsupported);
     }
     // 自己仅取当前账号，剔除已纠正为他人的借号局。对方按正式主体合并多账号。
     let players = db::rows(db, MATCHUPS_SQL, params![current.id, puuid], |row| {
@@ -89,13 +87,36 @@ pub fn matchups(db: &Connection, puuid: &str) -> Result<MatchupsResponse> {
 
 // 投影与搜索共用同一份槽位解析。纠正表只在正式发布时切换；纠正后即使没有
 // 主体快照（例如未计分的临时访客），也不能回退到被借用账号的名字或 Riot ID。
+// 稳定访客可能已没有计分样本。仅在缺少名称时按账号索引找本人最近的已发布修订，
+// 跳过本人账号借给别人的场次，不改评分表，也不要求旧库重放。
 const CUSTOM_SEATS: &str = "
     SELECT t.participant_id AS slot,
            CASE WHEN i.subject_id LIKE 'guest:temporary:%' THEN '单局临时访客'
+                WHEN i.subject_id LIKE 'guest:%' THEN coalesce(nullif(s.display_name,'访客'), (
+                    SELECT json_extract(seat.value,'$.gameName') ||
+                           coalesce('#' || nullif(json_extract(seat.value,'$.tagLine'),''),'')
+                    FROM match_participants own INDEXED BY participant_account
+                    CROSS JOIN match_decisions published ON published.run_id=d.run_id
+                        AND published.platform_id=own.platform_id AND published.game_id=own.game_id
+                    CROSS JOIN match_revisions r ON r.id=published.revision_id
+                    CROSS JOIN json_each(r.payload_json,'$.participants') seat
+                        ON json_extract(seat.value,'$.participantId')=own.participant_id
+                    LEFT JOIN match_identity_overrides assigned ON assigned.platform_id=own.platform_id
+                        AND assigned.game_id=own.game_id AND assigned.participant_id=own.participant_id
+                    WHERE own.puuid=substr(i.subject_id,7)
+                        AND json_extract(seat.value,'$.puuid')=own.puuid
+                        AND (assigned.subject_id IS NULL OR assigned.subject_id=i.subject_id)
+                        AND NOT EXISTS (SELECT 1 FROM json_each(published.decision_json,'$.reasonCodes')
+                                        WHERE value='PENDING_HISTORY')
+                        AND json_extract(seat.value,'$.gameName')<>''
+                    ORDER BY json_extract(r.payload_json,'$.gameCreationMs') DESC,
+                             own.game_id DESC,own.platform_id DESC LIMIT 1), '访客')
                 WHEN i.subject_id IS NOT NULL THEN coalesce(s.display_name, '访客')
-                ELSE s.display_name END AS name,
-           CASE WHEN i.subject_id IS NULL THEN
-              json_extract(j.value,'$.gameName')||'#'||json_extract(j.value,'$.tagLine') END AS riot_id
+                ELSE coalesce(s.display_name, nullif(json_extract(j.value,'$.gameName'),''),
+                              '访客 '||t.participant_id) END AS name,
+           CASE WHEN i.subject_id IS NULL AND json_extract(j.value,'$.gameName')<>'' THEN
+               json_extract(j.value,'$.gameName') ||
+               coalesce('#' || nullif(json_extract(j.value,'$.tagLine'),''),'') END AS riot_id
     FROM json_each(m.raw_detail_json,'$.participants') j
     CROSS JOIN match_participants t ON t.platform_id=m.platform_id AND t.game_id=m.game_id
         AND t.participant_id=json_extract(j.value,'$.participantId')
@@ -118,7 +139,7 @@ fn custom_filter() -> String {
 
 fn custom_page_sql(filter: &str) -> String {
     format!("SELECT m.raw_detail_json, d.decision_json,
-            (SELECT json_group_object(slot,name) FROM ({CUSTOM_SEATS}) WHERE name IS NOT NULL)
+            (SELECT json_group_object(slot,name) FROM ({CUSTOM_SEATS}))
          {filter} ORDER BY m.game_creation_ms DESC,m.game_id DESC,m.platform_id DESC LIMIT ?5 OFFSET ?6")
 }
 
@@ -184,13 +205,9 @@ fn summary(
     let mut winning_team = None;
     let mut consistent = true;
     for p in game.participants {
-        let name = names.remove(&p.participant_id).unwrap_or_else(|| {
-            if p.game_name.is_empty() {
-                format!("访客 {}", p.participant_id)
-            } else {
-                p.game_name
-            }
-        });
+        let name = names
+            .remove(&p.participant_id)
+            .unwrap_or_else(|| format!("访客 {}", p.participant_id));
         let opponent = match p.team_id {
             100 => {
                 blue.push(name);
@@ -247,15 +264,29 @@ mod tests {
         let explain = |sql: &str| {
             let mut stmt = db.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
             let args = rusqlite::params_from_iter(vec![0; stmt.parameter_count()]);
-            stmt.query_map(args, |r| r.get::<_, String>(3))
-                .unwrap()
-                .collect::<rusqlite::Result<Vec<_>>>()
-                .unwrap()
-                .join("\n")
+            stmt.query_map(args, |r| {
+                Ok(format!(
+                    "{}:{}",
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, String>(3)?
+                ))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+            .join("\n")
         };
         let page = explain(&custom_page_sql(&custom_filter()));
+        // 主分页不能排序全服历史；缺失快照的访客只在账号索引命中的本人历史中取最新一行。
         assert!(
-            page.contains("custom_match_history") && !page.contains("TEMP B-TREE"),
+            page.contains("SEARCH own USING INDEX participant_account (puuid=?)"),
+            "{page}"
+        );
+        assert!(
+            page.contains("custom_match_history")
+                && !page
+                    .lines()
+                    .any(|line| line.starts_with("0:") && line.contains("TEMP B-TREE")),
             "{page}"
         );
         let peers = explain(MATCHUPS_SQL);
