@@ -1,6 +1,8 @@
 # ZhenxinHex 代理开发规范
 
-本文件面向参与 ZhenxinHex 开发的编码代理。当前仓库版本为 **v0.5.0**，采用 Rust edition 2021 的 4-crate Workspace，业务接口统一为 `/api/v2`，健康检查为 `/api/health`，最低兼容客户端版本为 `0.3.0`。旧版业务路由返回 `426 CLIENT_UPGRADE_REQUIRED`。
+本文件面向参与 ZhenxinHex 开发的编码代理。当前仓库版本为 **v0.6.0**，采用 Rust edition 2021 的 4-crate Workspace，业务接口统一为 `/api/v2`，健康检查为 `/api/health`，最低兼容客户端版本为 `0.3.0`。旧版业务路由返回 `426 CLIENT_UPGRADE_REQUIRED`。
+
+[评分 V3（第五版）](docs/RATING_V3.md) 是可选的服务端规则，契约扩展见 `crates/zhenxin-core/src/v3.rs`。缺少算法标记的旧规则仍按 V2；新库及升级均不得自动启用 V3。涉及 V3 的试算、发布和回退要求管理端声明 `ratingProtocol: 3`。
 
 ## 目录与模块索引
 

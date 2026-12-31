@@ -4,8 +4,12 @@ use crate::state::{RecordViewState, SummonerSnapshot};
 use crate::theme::{DensityMetrics, Palette};
 use crate::ui::{badge_pill_sized, confidence_badge, format_duration, format_timestamp};
 use crate::views::honors;
-use crate::views::match_detail::{captured_stat, kda_text, status_badge};
-use crate::views::roster::{delta_display, last_rated_delta, placement_text, win_rate_text};
+use crate::views::match_detail::{
+    captured_stat, contribution_text, contribution_value, kda_text, status_badge, V3_MEDAL_NOTE,
+};
+use crate::views::roster::{
+    delta_display, last_rated_delta, placement_text, streak_text, win_rate_text,
+};
 use crate::views::{
     action_btn, asset_icon_slot, card, five_dim_bars, kda_average_text, percent_text, sample_value,
     section_title, ActionCb, BoolCb, MatchKeyCb, OptI32Cb, UsizeCb,
@@ -24,8 +28,8 @@ use gpui::{
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use zhenxin_core::{
-    ChampionCount, PlayerMatchSummary, PlayerProfile, PlayerRecordResponse, PlayerStats,
-    RatingEntry, RatingStatus,
+    is_v3, ChampionCount, PlayerMatchSummary, PlayerProfile, PlayerRating, PlayerRecordResponse,
+    PlayerStats, RatingEntry, RatingStatus,
 };
 use zhenxin_lcu::GameAssetCatalog;
 
@@ -254,6 +258,7 @@ fn render_hero_card(
 ) -> Div {
     let p = &record.player;
     let rating = &p.rating;
+    let v3 = is_v3(&record.rule_version);
     let (conf_label, conf_color) = confidence_badge(p.rating.confidence, palette);
     let stats = pick_stats(record, sample_limit);
     let champ_counts = collect_champion_counts(record);
@@ -568,20 +573,23 @@ fn render_hero_card(
                 .child(format!(
                     "累计计分 {} 场 · 平均贡献 {} · MVP {} / SVP {}",
                     rating.games_count,
-                    contribution_text(rating.average_contribution),
+                    contribution_text(rating.average_contribution, v3),
                     rating.mvp_count,
                     rating.svp_count
                 ))
-                .child(format!(
-                    "表现超预期 {} 场 · 败方加分 {} 场 · 胜方扣分 {} 场",
-                    rating.above_expected, rating.losses_with_gain, rating.wins_with_loss
-                ))
+                .child(rating_summary(rating, v3))
+                .when(v3, |el| {
+                    el.child(div().text_color(palette.text_muted).child(V3_MEDAL_NOTE))
+                })
                 .when(!record.run_id.is_empty(), |el| {
                     el.child(
                         div()
                             .truncate()
                             .text_color(palette.text_muted)
-                            .child(format!("评分批次 {}", record.run_id)),
+                            .child(format!(
+                                "评分批次 {} · {}",
+                                record.run_id, record.rule_version
+                            )),
                     )
                 }),
         )
@@ -611,6 +619,7 @@ fn render_hero_card(
         .child(render_compact_trend(
             &record.entries,
             sample_limit,
+            v3,
             palette,
             density,
         ));
@@ -655,8 +664,37 @@ fn hero_kpi_cell(
         )
 }
 
-fn contribution_text(score: Option<f64>) -> String {
-    score.map_or_else(|| "—".into(), |v| format!("{v:.1}"))
+fn rating_summary(rating: &PlayerRating, v3: bool) -> String {
+    if v3 {
+        format!("{}（不计入能力）", streak_text(rating))
+    } else {
+        format!(
+            "表现超预期 {} 场 · 败方加分 {} 场 · 胜方扣分 {} 场",
+            rating.above_expected, rating.losses_with_gain, rating.wins_with_loss
+        )
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn record_summary_keeps_v3_streak_points_independent_and_preserves_v2() {
+    let rating = PlayerRating {
+        current_streak: 0,
+        best_streak: 7,
+        streak_points: 18,
+        above_expected: 4,
+        wins_with_loss: 1,
+        losses_with_gain: 2,
+        ..Default::default()
+    };
+    assert_eq!(
+        rating_summary(&rating, true),
+        "当前连胜 0 场 · 最高 7 场 · 累计连胜奖励 18 分（不计入能力）"
+    );
+    assert_eq!(
+        rating_summary(&rating, false),
+        "表现超预期 4 场 · 败方加分 2 场 · 胜方扣分 1 场"
+    );
 }
 
 fn economy_stat_texts(stats: Option<&PlayerStats>) -> [String; 3] {
@@ -684,6 +722,7 @@ fn trend_window(entries: &[RatingEntry], limit: usize) -> &[RatingEntry] {
 fn render_compact_trend(
     entries: &[RatingEntry],
     sample_limit: usize,
+    v3: bool,
     palette: Palette,
     density: DensityMetrics,
 ) -> Div {
@@ -728,10 +767,10 @@ fn render_compact_trend(
                 palette.amber,
                 (1.0, 10.0),
                 format!(
-                    "有分 {} / {} 场 · 最近有分 {:.1}",
+                    "有分 {} / {} 场 · 最近有分 {}",
                     points.len(),
                     entries.len(),
-                    last.1
+                    contribution_value(last.1, v3)
                 ),
             )
         } else {
@@ -764,8 +803,10 @@ fn render_compact_trend(
             .appear(false)
             .tooltip_title(|p| format!("{} · {} #{}", format_timestamp(p.0), p.3, p.4).into())
             .tooltip_value(move |p, value| {
-                if personal {
-                    format!("{value:.1}").into()
+                if personal && v3 {
+                    format!("{value:.3}").into()
+                } else if personal {
+                    contribution_value(value, v3).into()
                 } else {
                     format!("{value:.0} ({:+})", p.2).into()
                 }
@@ -1146,6 +1187,7 @@ fn render_match_list(
                 .map(|d| (d.match_data.platform_id.as_str(), d.match_data.game_id))
         });
 
+    let v3 = is_v3(&record.rule_version);
     let rows = if record.matches.is_empty() {
         let empty_tip = if state.rated_only && state.champion_filter.is_none() {
             "暂无已计入的自定义对局，可关闭「只看自定义」查看全部收录对局"
@@ -1168,6 +1210,7 @@ fn render_match_list(
                 render_match_row(
                     i,
                     m,
+                    v3,
                     is_sel,
                     icon_cache,
                     catalog,
@@ -1255,6 +1298,7 @@ fn render_match_list(
 fn render_match_row(
     idx: usize,
     m: &PlayerMatchSummary,
+    v3: bool,
     is_selected: bool,
     icon_cache: &HashMap<String, Arc<RenderImage>>,
     catalog: &GameAssetCatalog,
@@ -1432,7 +1476,7 @@ fn render_match_row(
                         .items_end()
                         .text_size(px(density.fs_sm))
                         .text_color(palette.text_primary)
-                        .child(contribution_text(fields.contribution))
+                        .child(contribution_text(fields.contribution, v3))
                         .child(
                             div()
                                 .text_size(px(badge_fs))
@@ -1625,7 +1669,7 @@ mod tests {
         for limit in [20, 50, 100] {
             let window = trend_window(&entries, limit);
             assert_eq!(window.len(), limit);
-            assert_eq!(contribution_text(window[0].contribution_score), "—");
+            assert_eq!(contribution_text(window[0].contribution_score, false), "—");
             assert_eq!(
                 window.iter().filter_map(|e| e.contribution_score).count(),
                 limit - 1

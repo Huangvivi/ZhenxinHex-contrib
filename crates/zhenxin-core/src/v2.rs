@@ -1,5 +1,8 @@
 //! V2 只传输计算结果；胜率、排名和分组没有客户端计算入口。
-use crate::{BalanceConstraints, LobbyMemberQuery, ScoringConfig, TeamPlan};
+use crate::{
+    BalanceConstraints, ContributionV3, LobbyMemberQuery, ScoringConfig, SettlementV3, TeamPlan,
+    V3Coverage,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -57,7 +60,12 @@ impl MatchDecision {
                 "INVALID_IDENTITY" => "参赛身份缺失或重复",
                 "INVALID_OUTCOME" => "胜负数据异常",
                 "MISSING_GAME_TYPE" => "战报缺少对局类型",
-                "CRITICAL_STATS_UNAVAILABLE" => "关键统计不足，仅按原胜负份额结算",
+                "CRITICAL_STATS_UNAVAILABLE" => "关键统计不足，仅按胜负结算",
+                "V3_OUTCOME_ONLY" => "仅分配共同胜负分池，不调幅、不评奖",
+                "TIMELINE_UNAVAILABLE" => "时间线未核验，双方停用交换、开团、支援及事件修正",
+                "CONTROL_UNAVAILABLE" => "控制数据不全，双方停用控制与开团项",
+                "SURRENDER_UNKNOWN" => "普通投降状态未知，不扣末段分",
+                "SURRENDER_CONFIRMED" => "普通投降，不扣末段分",
                 "TURRETS_UNAVAILABLE" => "塔伤数据不全，双方停用推塔项",
                 "RECENT_OVERLAP" => "90 分钟内与已确认内战至少重合 8 人",
                 "RETURNING_GUEST" => "有回访替补",
@@ -82,6 +90,8 @@ pub struct MatchPrediction {
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Contribution {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v3: Option<ContributionV3>,
     pub score: f64,
     pub raw: f64,
     pub participation: f64,
@@ -95,6 +105,8 @@ pub struct Contribution {
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SkillEvent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v3: Option<SettlementV3>,
     pub mu_before: f64,
     pub sigma_before: f64,
     pub mu_after: f64,
@@ -200,6 +212,8 @@ pub struct RatingRun {
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RunDiff {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v3: Option<V3Coverage>,
     pub before_matches: usize,
     pub after_matches: usize,
     pub before_ranked: usize,
@@ -222,6 +236,8 @@ pub struct PlayerChange {
     pub after_mvp: usize,
     pub before_svp: usize,
     pub after_svp: usize,
+    pub before_streak_points: usize,
+    pub after_streak_points: usize,
     pub identity_changed: bool,
 }
 

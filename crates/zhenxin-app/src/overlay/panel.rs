@@ -6,7 +6,7 @@ use gpui::{
 };
 use std::{cell::RefCell, collections::HashMap, rc::Rc, sync::Arc};
 use winapi::shared::windef::HWND;
-use zhenxin_core::{match_honors, MatchDetailResponse, RatingStatus};
+use zhenxin_core::{is_v3, match_honors, MatchDetailResponse, RatingStatus};
 
 type Game = (String, i64);
 
@@ -285,6 +285,7 @@ impl Panel {
         let detail = &r.detail;
         let game = &detail.match_data;
         let decision = &detail.decision;
+        let v3 = is_v3(&detail.rule_version);
         let key = (game.platform_id.clone(), game.game_id);
         let match_key = format!("{}:{}", game.platform_id, game.game_id);
         let slots = match_detail::slot_ratings(detail);
@@ -299,6 +300,7 @@ impl Panel {
             None => ("赛后战报", p.text_primary),
         };
         let status = match decision.status {
+            RatingStatus::Rated if v3 => "V3 · 已计分",
             RatingStatus::Rated => "已计分",
             RatingStatus::Review => "待审核",
             RatingStatus::Archived => "未计分",
@@ -373,7 +375,10 @@ impl Panel {
                 decision.status,
                 decision.contribution_quality,
             );
-            let score = contribution.map_or_else(|| "—".into(), |c| format!("{:.1}", c.score));
+            let score = match_detail::contribution_text(
+                contribution.map(|c| c.score),
+                v3 || contribution.is_some_and(|c| c.v3.is_some()),
+            );
             let medal = match_detail::medal(contribution).unwrap_or("");
             let me = !r.me.is_empty() && m.puuid == r.me;
             let icon = r.icons.get(&format!("champ:{}", m.champion_id));
@@ -444,16 +449,21 @@ impl Panel {
             list = list.child(div().p(px(12.)).child("暂无参赛数据"));
         }
         body = body.child(list);
+        let countdown_hint = if r.paused {
+            "移开鼠标继续倒计时"
+        } else {
+            "悬停暂停自动关闭"
+        };
         body.child(
             row()
                 .h(px(23.))
                 .justify_center()
                 .text_size(px(11.))
                 .text_color(p.text_muted)
-                .child(if r.paused {
-                    "移开鼠标继续倒计时"
+                .child(if v3 && decision.status == RatingStatus::Rated {
+                    format!("{} {countdown_hint}", match_detail::V3_MEDAL_NOTE)
                 } else {
-                    "悬停暂停自动关闭"
+                    countdown_hint.into()
                 }),
         )
     }

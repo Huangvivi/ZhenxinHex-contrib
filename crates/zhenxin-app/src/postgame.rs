@@ -8,6 +8,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::time::{self, Instant};
 use zhenxin_core::{
     valid_capture_account, IngestRequest, KnownIdsRequest, MatchDetailResponse, MatchIngestPayload,
+    COLLECTOR_VERSION,
 };
 
 const INTERVAL: Duration = Duration::from_secs(3);
@@ -240,13 +241,22 @@ impl Tracker {
         {
             return None;
         }
-        let game = match &self.pending.as_ref()?.payload {
+        let mut game = match &self.pending.as_ref()?.payload {
             Some(game) => game.clone(),
             None => source.payload(account, id).await?,
         };
         if !self.matches(account, &game, id) || source.known(account, id).await != Some(false) {
             return None;
         }
+        if !input.borrow().auto_sync {
+            return None;
+        }
+        // 为战报上传留一个轮询间隔，不能把截止前的剩余时间都花在可选采集上。
+        let timeline_deadline = deadline - INTERVAL;
+        if Instant::now() < timeline_deadline {
+            let _ = time::timeout_at(timeline_deadline, source.enrich_timeline(&mut game)).await;
+        }
+        // 采集期间设置或账号可能变化，上传前重新确认。
         let current = input.borrow().clone();
         if current.auto_sync
             && current.same_account(account)
@@ -281,6 +291,7 @@ trait Source {
         id: i64,
     ) -> impl Future<Output = Result<MatchDetailResponse, DetailError>> + Send;
     fn known(&self, account: &PostgameInput, id: i64) -> impl Future<Output = Option<bool>> + Send;
+    fn enrich_timeline(&self, game: &mut MatchIngestPayload) -> impl Future<Output = ()> + Send;
     fn upload(&self, game: MatchIngestPayload, name: &str) -> impl Future<Output = ()> + Send;
 }
 
@@ -299,7 +310,7 @@ impl Source for ServerClient {
     }
 
     async fn payload(&self, account: &PostgameInput, id: i64) -> Option<MatchIngestPayload> {
-        zhenxin_lcu::get_match_ingest_payload(id, &account.platform_id)
+        zhenxin_lcu::get_match_ingest_detail(id, &account.platform_id)
             .await
             .ok()
     }
@@ -325,10 +336,15 @@ impl Source for ServerClient {
             .known_ids(&KnownIdsRequest {
                 platform_id: account.platform_id.clone(),
                 game_ids: vec![id],
+                collector_version: COLLECTOR_VERSION,
             })
             .await
             .ok()?;
         Some(response.known_game_ids.contains(&id))
+    }
+
+    async fn enrich_timeline(&self, game: &mut MatchIngestPayload) {
+        zhenxin_lcu::enrich_match_ingest_timeline(game).await;
     }
 
     async fn upload(&self, game: MatchIngestPayload, name: &str) {
@@ -448,9 +464,11 @@ async fn run_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::{routing::post, Json, Router};
     use std::collections::HashMap;
     use std::sync::Mutex;
-    use zhenxin_core::{FieldQuality, IngestParticipant, RatingStatus};
+    use tokio::net::TcpListener;
+    use zhenxin_core::{FieldQuality, IngestParticipant, MatchTimeline, RatingStatus};
 
     const END: i64 = 1_000_000;
 
@@ -507,7 +525,9 @@ mod tests {
         payloads: HashMap<i64, MatchIngestPayload>,
         details: HashMap<i64, MatchDetailResponse>,
         known: Option<bool>,
+        timeline: Option<MatchTimeline>,
         calls: Mutex<Vec<(&'static str, i64)>>,
+        uploaded: Mutex<Vec<MatchIngestPayload>>,
         uploaded_by: Mutex<Vec<String>>,
     }
 
@@ -541,8 +561,14 @@ mod tests {
             self.known
         }
 
+        async fn enrich_timeline(&self, game: &mut MatchIngestPayload) {
+            self.calls.lock().unwrap().push(("timeline", game.game_id));
+            game.timeline.clone_from(&self.timeline);
+        }
+
         async fn upload(&self, game: MatchIngestPayload, name: &str) {
             self.calls.lock().unwrap().push(("upload", game.game_id));
+            self.uploaded.lock().unwrap().push(game);
             self.uploaded_by.lock().unwrap().push(name.into());
         }
     }
@@ -685,6 +711,7 @@ mod tests {
         let mut tracker = pending(Phase::Ending, None);
         assert!(tracker.poll(&source, &account, &rx).await.is_none());
         assert!(source.uploaded_by.get_mut().unwrap().is_empty());
+        assert!(!source.calls.get_mut().unwrap().contains(&("timeline", 8)));
 
         source.known = Some(false);
         let mut latest = account.clone();
@@ -702,6 +729,7 @@ mod tests {
             assert!(tracker.poll(&source, &account, &rx).await.is_none());
         }
         assert_eq!(*source.uploaded_by.get_mut().unwrap(), ["更新后的上传者"]);
+        assert_eq!(*source.uploaded.get_mut().unwrap(), [game(8, END)]);
         assert_eq!(
             source
                 .calls
@@ -717,6 +745,82 @@ mod tests {
         let mut switched = pending(Phase::Ending, None);
         assert!(switched.poll(&source, &account, &rx).await.is_none());
         assert_eq!(*source.uploaded_by.get_mut().unwrap(), ["更新后的上传者"]);
+    }
+
+    #[tokio::test]
+    async fn supplements_the_selected_match_before_upload() {
+        let account = account("EndOfGame", true);
+        let (_tx, rx) = watch::channel(account.clone());
+        let mut payload = game(8, END);
+        payload.collector_version = COLLECTOR_VERSION;
+        payload.game_ended_in_surrender = Some(false);
+        let timeline = MatchTimeline {
+            end_ms: 450_000,
+            ..Default::default()
+        };
+        let mut source = Fake {
+            session: Some(8),
+            payloads: [(8, payload.clone())].into(),
+            known: Some(false),
+            timeline: Some(timeline.clone()),
+            ..Default::default()
+        };
+        let mut tracker = pending(Phase::Ending, None);
+        assert!(tracker.poll(&source, &account, &rx).await.is_none());
+        assert_eq!(
+            *source.calls.get_mut().unwrap(),
+            [
+                ("session", 0),
+                ("detail", 8),
+                ("payload", 8),
+                ("known", 8),
+                ("timeline", 8),
+                ("upload", 8)
+            ]
+        );
+        payload.timeline = Some(timeline);
+        assert_eq!(*source.uploaded.get_mut().unwrap(), [payload]);
+    }
+
+    #[tokio::test]
+    async fn skips_optional_timeline_when_upload_window_is_nearly_closed() {
+        let account = account("EndOfGame", true);
+        let (_tx, rx) = watch::channel(account.clone());
+        let mut source = Fake {
+            session: Some(8),
+            payloads: [(8, game(8, END))].into(),
+            known: Some(false),
+            ..Default::default()
+        };
+        let mut tracker = pending(Phase::Ending, None);
+        tracker.pending.as_mut().unwrap().deadline = Instant::now() + INTERVAL / 2;
+        assert!(tracker.poll(&source, &account, &rx).await.is_none());
+        assert!(!source.calls.get_mut().unwrap().contains(&("timeline", 8)));
+        assert_eq!(*source.uploaded.get_mut().unwrap(), [game(8, END)]);
+    }
+
+    #[tokio::test]
+    async fn known_ids_declares_v3_collector_on_the_wire() {
+        let app = Router::new().route(
+            "/api/v2/matches/known-ids",
+            post(|Json(body): Json<serde_json::Value>| async move {
+                assert_eq!(
+                    body,
+                    serde_json::json!({"platformId":"HN1", "gameIds":[8], "collectorVersion":3})
+                );
+                Json(serde_json::json!({"knownGameIds":[8]}))
+            }),
+        );
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let client = ServerClient::loopback(listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        assert_eq!(
+            client.known(&account("EndOfGame", true), 8).await,
+            Some(true)
+        );
+        server.abort();
     }
 
     #[tokio::test]

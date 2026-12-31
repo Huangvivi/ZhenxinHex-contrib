@@ -1,3 +1,4 @@
+use super::game_timeline::{collect_match_timeline, read_match_timeline};
 use super::model::{de_null_or_default, valid_id};
 use crate::http::{get, LcuError};
 use serde::Deserialize;
@@ -72,6 +73,8 @@ struct Stats {
     #[serde(deserialize_with = "de_null_or_default")]
     champ_level: i32,
     game_ended_in_early_surrender: Option<bool>,
+    #[serde(deserialize_with = "optional_bool")]
+    game_ended_in_surrender: Option<bool>,
     kills: Option<i32>,
     deaths: Option<i32>,
     assists: Option<i32>,
@@ -113,6 +116,10 @@ struct Stats {
     player_augment5: i32,
     #[serde(deserialize_with = "de_null_or_default", alias = "augment6")]
     player_augment6: i32,
+}
+
+fn optional_bool<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+    Ok(serde_json::Value::deserialize(d)?.as_bool())
 }
 
 impl Stats {
@@ -203,6 +210,18 @@ impl GameDetail {
         if !(1..=chrono::Utc::now().timestamp_millis() + 300_000).contains(&game_creation_ms) {
             return Err(LcuError::Invalid("无效的对局时间".into()));
         }
+        let game_ended_in_surrender = if self.participants.len() == 10 {
+            let mut flags = self
+                .participants
+                .iter()
+                .map(|p| p.stats.as_ref()?.game_ended_in_surrender);
+            flags
+                .next()
+                .flatten()
+                .filter(|&flag| flags.all(|other| other == Some(flag)))
+        } else {
+            None
+        };
         let mut accounts = HashSet::new();
         let mut participants = Vec::with_capacity(self.participants.len());
         let mut slots = HashSet::new();
@@ -281,16 +300,34 @@ impl GameDetail {
             queue_id: self.queue_id,
             map_id: self.map_id,
             participants,
+            timeline: None,
+            game_ended_in_surrender,
         })
     }
+}
+
+/// 只读取对局详情，用于定位赛后战报或尚未决定是否上传的候选。
+pub async fn get_match_ingest_detail(
+    game_id: i64,
+    fallback_platform: &str,
+) -> Result<MatchIngestPayload, LcuError> {
+    let detail: GameDetail = get(&format!("lol-match-history/v1/games/{game_id}")).await?;
+    detail.into_payload(game_id, fallback_platform)
+}
+
+/// 上传前尽力补充时间线。失败时保留原有详情和证据。
+pub async fn enrich_match_ingest_timeline(payload: &mut MatchIngestPayload) {
+    let game_id = payload.game_id;
+    collect_match_timeline(payload, read_match_timeline(game_id)).await;
 }
 
 pub async fn get_match_ingest_payload(
     game_id: i64,
     fallback_platform: &str,
 ) -> Result<MatchIngestPayload, LcuError> {
-    let detail: GameDetail = get(&format!("lol-match-history/v1/games/{game_id}")).await?;
-    detail.into_payload(game_id, fallback_platform)
+    let mut payload = get_match_ingest_detail(game_id, fallback_platform).await?;
+    enrich_match_ingest_timeline(&mut payload).await;
+    Ok(payload)
 }
 
 #[cfg(test)]
@@ -319,7 +356,7 @@ mod tests {
         }));
         let p = &g.participants[0];
         let c = &p.capture;
-        assert_eq!(g.collector_version, 2);
+        assert_eq!(g.collector_version, 3);
         assert_eq!(p.augments, [1, 0, 0, 0, 0, 0]);
         assert_eq!(c.kills, FieldQuality::Verified);
         assert!(c.outcome_available() && c.critical_available() && c.turrets_available());
@@ -353,6 +390,8 @@ mod tests {
         assert_eq!(g.participants[0].capture.time_ccing_others, Some(0));
         let mut old = serde_json::to_value(&g).unwrap();
         old.as_object_mut().unwrap().remove("collectorVersion");
+        old.as_object_mut().unwrap().remove("timeline");
+        old.as_object_mut().unwrap().remove("gameEndedInSurrender");
         old["participants"][0]
             .as_object_mut()
             .unwrap()
@@ -360,9 +399,54 @@ mod tests {
         let legacy = serde_json::from_value::<MatchIngestPayload>(old).unwrap();
         assert_eq!(legacy.collector_version, 0);
         assert_eq!(legacy.participants[0].capture, CaptureInfo::default());
+        assert_eq!(legacy.timeline, None);
+        assert_eq!(legacy.game_ended_in_surrender, None);
         let partial: CaptureInfo = serde_json::from_value(json!({"deaths":"verified"})).unwrap();
         assert_eq!(partial.kills, FieldQuality::Missing);
         assert_eq!(partial.deaths, FieldQuality::Verified);
+    }
+
+    #[test]
+    fn ordinary_surrender_requires_ten_explicit_matching_values() {
+        let parse = |participants: Vec<_>| {
+            serde_json::from_value::<GameDetail>(json!({
+                "gameCreation":1000, "gameDuration":600, "gameMode":"KIWI",
+                "gameType":"CUSTOM_GAME", "queueId":3270, "mapId":12,
+                "participants":participants,
+            }))
+            .unwrap()
+            .into_payload(1, "CN")
+            .unwrap()
+        };
+        for surrender in [false, true] {
+            let players: Vec<_> = (1..=10)
+                .map(|i| {
+                    json!({"participantId":i,"teamId":if i <= 5 {100} else {200},"championId":1,
+                        "stats":{"gameEndedInSurrender":surrender,"gameEndedInEarlySurrender":!surrender}})
+                })
+                .collect();
+            let g = parse(players.clone());
+            assert_eq!(g.game_ended_in_surrender, Some(surrender));
+            assert_eq!(
+                serde_json::to_value(&g).unwrap()["gameEndedInSurrender"],
+                surrender
+            );
+            assert_eq!(g.participants[0].early_surrender, !surrender);
+            assert!(g.timeline.is_none());
+            assert_eq!(parse(players[..9].to_vec()).game_ended_in_surrender, None);
+
+            for replacement in [
+                json!({"gameEndedInSurrender": !surrender}),
+                json!({"gameEndedInSurrender": null}),
+                json!({"gameEndedInSurrender": "true"}),
+                json!({"gameEndedInEarlySurrender": true}),
+                json!(null),
+            ] {
+                let mut incomplete = players.clone();
+                incomplete[9]["stats"] = replacement;
+                assert_eq!(parse(incomplete).game_ended_in_surrender, None);
+            }
+        }
     }
 
     #[test]

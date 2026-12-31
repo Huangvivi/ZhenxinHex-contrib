@@ -1,16 +1,18 @@
-//! Server-only V2 scoring. Inputs are the approved, merged revision of each game.
+//! Server-only versioned scoring. Inputs are the approved, merged revision of each game.
 //! No database, clock or client-supplied ratings participate in replay.
 
 mod balance;
 mod contribution;
 mod eligibility;
 mod history;
+mod performance_v3;
 mod skill;
+mod skill_v3;
 
 use std::collections::{HashMap, HashSet};
 use zhenxin_core::{
     IngestParticipant, MatchDecision, MatchIngestPayload, ParticipantRatingDelta, PlayerRating,
-    RatingStatus, ScoringConfig,
+    RatingAlgorithm, RatingStatus, ScoringConfig,
 };
 
 pub use balance::balance;
@@ -85,17 +87,22 @@ pub fn replay(
         let game = &input.game;
         let mut seats = eligibility::resolve(input, accounts, &roster);
         let mut decision = eligibility::decide(input, &seats, config);
-        contribution::score(&mut seats, decision.contribution_quality);
+        match config.algorithm {
+            RatingAlgorithm::V2 => contribution::score(&mut seats, decision.contribution_quality),
+            RatingAlgorithm::V3 => performance_v3::score(game, &mut seats, &decision),
+        }
         match decision.status {
             RatingStatus::Rated => {
                 let lineup = history::lineup(&seats);
                 let repeats = history.repeats(game, &lineup);
-                decision.prediction = Some(skill::settle(
-                    &mut seats,
-                    &mut output.ratings,
-                    repeats,
-                    config,
-                ));
+                decision.prediction = Some(match config.algorithm {
+                    RatingAlgorithm::V2 => {
+                        skill::settle(&mut seats, &mut output.ratings, repeats, config)
+                    }
+                    RatingAlgorithm::V3 => {
+                        skill_v3::settle(&mut seats, &mut output.ratings, config)
+                    }
+                });
                 history.record(game, lineup, repeats, &mut output.ratings);
             }
             RatingStatus::Review => history.suggest(game, &seats, &mut decision),

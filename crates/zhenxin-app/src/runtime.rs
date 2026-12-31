@@ -25,6 +25,7 @@ use zhenxin_core::{
     AuthRole, BindAccountRequest, ClientAccount, CreatePlayerRequest, IngestRequest,
     IngestResponse, KnownIdsRequest, LobbyMemberQuery, LobbyRegistration, LobbyResolveRequest,
     LobbyResolveResponse, MatchIngestPayload, RosterResponse, UpdatePlayerRequest,
+    COLLECTOR_VERSION,
 };
 use zhenxin_lcu::{
     get_current_platform_id, get_current_summoner, get_custom_lobby_members, get_friends,
@@ -2655,6 +2656,7 @@ async fn sync_accounts(
             .known_ids(&KnownIdsRequest {
                 platform_id: platform_id.clone(),
                 game_ids: game_ids.clone(),
+                collector_version: COLLECTOR_VERSION,
             })
             .await
         {
@@ -2670,12 +2672,10 @@ async fn sync_accounts(
             }
         };
 
-        let new_ids: Vec<i64> = game_ids
-            .into_iter()
-            .filter(|id| !known_set.contains(id))
-            .collect();
+        // 服务端按采集器能力决定哪些旧局仍需补采。
+        let needed_ids = game_ids.into_iter().filter(|id| !known_set.contains(id));
         let mut batch: Vec<MatchIngestPayload> = Vec::with_capacity(INGEST_BATCH_SIZE);
-        for game_id in new_ids {
+        for game_id in needed_ids {
             if let Ok(payload) = get_match_ingest_payload(game_id, &platform_id).await {
                 batch.push(payload);
                 if batch.len() >= INGEST_BATCH_SIZE {

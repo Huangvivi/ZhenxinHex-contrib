@@ -200,6 +200,284 @@ fn kiwi(id: i64) -> MatchIngestPayload {
     }
 }
 
+fn final_fight(id: i64) -> MatchIngestPayload {
+    let mut g = kiwi(id);
+    for p in &mut g.participants {
+        p.kills = if p.participant_id == 1 { 5 } else { 0 };
+        p.assists = if p.participant_id == 2 { 5 } else { 0 };
+        p.deaths = i32::from(!p.win);
+        p.capture.time_ccing_others = Some(p.participant_id * 3);
+    }
+    g.game_ended_in_surrender = Some(false);
+    g.timeline = Some(MatchTimeline {
+        end_ms: 1_800_000,
+        kills: (0..5)
+            .map(|i| ChampionKill {
+                timestamp_ms: 1_770_000 + [0, 4_000, 6_000, 8_000, 10_000][i],
+                killer_id: 1,
+                victim_id: 6 + i as i32,
+                assists: vec![2],
+            })
+            .collect(),
+        buildings: vec![BuildingKill {
+            timestamp_ms: 1_789_000,
+            killer_id: 2,
+            team_id: 200,
+            ..Default::default()
+        }],
+    });
+    g
+}
+
+async fn v3_candidate(app: &Router) -> (String, RunDiff) {
+    let request = json!({"reason":"核对第五版","ratingProtocol":3,"config":{"algorithm":"v3"}});
+    let run: RatingRun =
+        serde_json::from_value(call(app, "POST", RUNS, "admin", request, 200).await).unwrap();
+    assert!(run.rule_version.starts_with("rating-v3."));
+    await_preview(app, &run.id).await;
+    let diff =
+        serde_json::from_value(admin_get(app, &format!("{RUNS}/{}/diff", run.id)).await).unwrap();
+    (run.id, diff)
+}
+
+async fn confirm_v3(app: &Router, id: &str, status: u16) {
+    call(
+        app,
+        "POST",
+        &format!("{RUNS}/{id}/publish"),
+        "admin",
+        json!({"ratingProtocol":3,"reason":"核对结果"}),
+        status,
+    )
+    .await;
+}
+
+#[test]
+fn old_snapshots_default_to_v2_and_v3_parameters_are_frozen() {
+    let old: ScoringConfig = serde_json::from_value(json!({"minDurationSecs":525})).unwrap();
+    assert_eq!(old.algorithm, RatingAlgorithm::V2);
+    assert!(serde_json::to_value(&old)
+        .unwrap()
+        .get("algorithm")
+        .is_none());
+    assert_eq!(
+        serde_json::from_value::<PlayerRating>(json!({"gamesCount":10}))
+            .unwrap()
+            .streak_points,
+        0
+    );
+    let old_event: SkillEvent = serde_json::from_value(json!({
+        "muBefore":25,"muAfter":26,"sigmaBefore":8,"sigmaAfter":7,
+        "personalResidual":0,"outcomeResidual":0,"personalDelta":0,"outcomeDelta":40
+    }))
+    .unwrap();
+    assert!(old_event.v3.is_none());
+    let mut v3 = ScoringConfig {
+        min_duration_secs: 525,
+        ..ScoringConfig::v3()
+    };
+    assert!(v3.validate().is_ok());
+    v3.outcome_min = 0.40;
+    assert!(v3.validate().is_err());
+    assert!(serde_json::from_value::<ScoringConfig>(json!({"algorithm":"v4"})).is_err());
+}
+
+#[tokio::test]
+async fn v3_empty_database_health_and_preview_do_not_activate_rules() {
+    let app = router(Config {
+        member_token: "member".into(),
+        admin_token: "admin".into(),
+        database_path: ":memory:".into(),
+        bind_addr: "127.0.0.1:0".parse().unwrap(),
+    })
+    .unwrap();
+    let health = call(&app, "GET", "/api/health", "", Value::Null, 200).await;
+    assert_eq!(health["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(health["apiVersion"], API_VERSION);
+    assert_eq!(health["ratingState"], "active");
+    let old = roster(&app).await;
+    let (id, diff) = v3_candidate(&app).await;
+    assert_eq!(diff.v3, Some(V3Coverage::default()));
+    assert_eq!(roster(&app).await, old);
+    let rules: Vec<RatingRuleVersion> =
+        serde_json::from_value(admin_get(&app, "/api/v2/admin/rating-rules").await).unwrap();
+    assert_eq!(rules.len(), 2);
+    assert!(rules
+        .iter()
+        .all(|rule| rule.active == (rule.id == old.rule_version)
+            && rule_algorithm(&rule.id) == Some(rule.config.algorithm)));
+    call(
+        &app,
+        "POST",
+        &format!("{RUNS}/{id}/publish"),
+        "member",
+        json!({"reason":"成员不能发布","ratingProtocol":3}),
+        403,
+    )
+    .await;
+    assert_eq!(roster(&app).await, old);
+}
+
+#[tokio::test]
+async fn v3_preview_isolated_auto_replay_restart_and_revert_keep_new_games() {
+    let (tmp, app) = setup();
+    seed(&app).await;
+    ingest(&app, &[final_fight(1), kiwi(2)]).await;
+    let original = roster(&app).await;
+    assert!(original.rule_version.starts_with("rating-v2."));
+    let legacy = json!({"reason":"旧版请求"});
+    call(
+        &app,
+        "POST",
+        RUNS,
+        "admin",
+        json!({"reason":"无能力声明","config":{"algorithm":"v3"}}),
+        400,
+    )
+    .await;
+    let mixed = json!({"reason":"混入旧权重","ratingProtocol":3,
+        "config":{"algorithm":"v3","outcomeMax":0.4}});
+    call(&app, "POST", RUNS, "admin", mixed, 400).await;
+    let (stale, _) = v3_candidate(&app).await;
+    assert_eq!(roster(&app).await, original);
+    assert!(slot(&admin_detail(&app, 1).await, 1)
+        .contribution
+        .as_ref()
+        .unwrap()
+        .v3
+        .is_none());
+    call(&app, "POST", RUNS, "admin", legacy.clone(), 400).await;
+    call(
+        &app,
+        "POST",
+        &format!("{RUNS}/{stale}/publish"),
+        "admin",
+        legacy.clone(),
+        400,
+    )
+    .await;
+    let mut incomplete = kiwi(3);
+    incomplete.participants[0].capture.assists = FieldQuality::Missing;
+    ingest(&app, &[incomplete]).await;
+    let v2 = roster(&app).await;
+    assert_eq!(v2.rule_version, original.rule_version);
+    confirm_v3(&app, &stale, 409).await;
+    let (candidate, diff) = v3_candidate(&app).await;
+    assert_eq!(
+        diff.v3,
+        Some(V3Coverage {
+            rated: 3,
+            timeline: 1,
+            control: 1,
+            outcome_only: 1,
+            late_penalties: 1
+        })
+    );
+    assert!(diff
+        .players
+        .iter()
+        .any(|p| p.before_streak_points == 0 && p.after_streak_points == 2));
+    confirm_v3(&app, &candidate, 200).await;
+    let published = roster(&app).await;
+    assert_eq!(published.config, ScoringConfig::v3());
+    assert_eq!(published.run_id, candidate);
+    let first = admin_detail(&app, 1).await;
+    let c = |slot_id| {
+        slot(&first, slot_id)
+            .contribution
+            .as_ref()
+            .unwrap()
+            .v3
+            .as_ref()
+            .unwrap()
+    };
+    assert_eq!(c(6).late_penalty, 0.35);
+    assert_eq!(c(2).evidence.as_ref().unwrap().pushes, 1);
+    assert!((c(2).event_bonus - 0.15).abs() < 1e-12);
+    assert_eq!(
+        first.deltas.iter().map(|d| d.delta.unwrap()).sum::<i32>(),
+        0
+    );
+    assert!(first
+        .deltas
+        .iter()
+        .all(|d| d.event.as_ref().unwrap().v3.is_some()));
+    assert!(slot(&detail(&app, 1).await, 4).event.is_none()); // 访客仍不公开能力。
+    let second = admin_detail(&app, 2).await;
+    for code in ["TIMELINE_UNAVAILABLE", "CONTROL_UNAVAILABLE"] {
+        assert!(second.decision.reason_codes.iter().any(|s| s == code));
+    }
+    let third = admin_detail(&app, 3).await;
+    assert!(third.deltas.iter().all(|d| d.contribution.is_none()
+        && d.event.as_ref().unwrap().v3.as_ref().unwrap().adjustment == 0.0));
+    drop(app);
+    let app = router(test_config(&tmp)).unwrap();
+    assert_eq!(roster(&app).await, published);
+    let (repeat, diff) = v3_candidate(&app).await;
+    assert!(diff.players.is_empty() && diff.matches.is_empty());
+    confirm_v3(&app, &repeat, 200).await;
+    assert_eq!(roster(&app).await.rule_version, published.rule_version);
+    assert_eq!(admin_detail(&app, 1).await.deltas, first.deltas);
+    ingest(&app, &[final_fight(4)]).await;
+    let current = roster(&app).await;
+    assert_eq!(current.rule_version, published.rule_version);
+    assert_eq!(
+        slot(&admin_detail(&app, 4).await, 1)
+            .event
+            .as_ref()
+            .unwrap()
+            .v3
+            .as_ref()
+            .unwrap()
+            .streak,
+        4
+    );
+    let rollback = format!("{RUNS}/{}/rollback", v2.run_id);
+    call(&app, "POST", &rollback, "admin", legacy, 400).await;
+    let response = call(
+        &app,
+        "POST",
+        &rollback,
+        "admin",
+        json!({"reason":"回退规则","ratingProtocol":3}),
+        200,
+    )
+    .await;
+    let id = response["id"].as_str().unwrap();
+    await_preview(&app, id).await;
+    assert_eq!(roster(&app).await, current);
+    confirm_v3(&app, id, 200).await;
+    let restored = roster(&app).await;
+    assert_eq!(restored.rule_version, v2.rule_version);
+    assert_eq!(restored.valid_matches, 4);
+    assert!(slot(&admin_detail(&app, 4).await, 1)
+        .event
+        .as_ref()
+        .unwrap()
+        .v3
+        .is_none());
+}
+
+#[tokio::test]
+async fn v3_corrupt_pool_cannot_replace_active_board() {
+    let (tmp, app) = setup();
+    seed(&app).await;
+    ingest(&app, &[final_fight(1)]).await;
+    let old = roster(&app).await;
+    let (id, _) = v3_candidate(&app).await;
+    let db = rusqlite::Connection::open(test_config(&tmp).database_path).unwrap();
+    let changed = db
+        .execute(
+            "UPDATE rating_events SET delta_json=json_set(delta_json,'$.delta',-51)
+         WHERE run_id=?1 AND participant_id=1",
+            [&id],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+    confirm_v3(&app, &id, 400).await;
+    assert_eq!(roster(&app).await, old);
+}
+
 #[tokio::test]
 async fn legacy_routes_require_upgrade_even_with_valid_token() {
     let (_tmp, app) = setup();

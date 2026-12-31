@@ -1,7 +1,46 @@
 //! 战报采集证据。版本号表示采集器能力，不能代替逐字段质量判断。
 use serde::{Deserialize, Serialize};
 
-pub const COLLECTOR_VERSION: u32 = 2;
+pub const COLLECTOR_VERSION: u32 = 3;
+pub const MAX_TIMELINE_KILLS: usize = 2048;
+pub const MAX_TIMELINE_BUILDINGS: usize = 256;
+
+/// 只保留复算需要的相对时间和参赛槽位，不上传原始帧及位置。
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MatchTimeline {
+    pub end_ms: i64,
+    pub kills: Vec<ChampionKill>,
+    pub buildings: Vec<BuildingKill>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChampionKill {
+    pub timestamp_ms: i64,
+    pub killer_id: i32,
+    pub victim_id: i32,
+    pub assists: Vec<i32>,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BuildingKind {
+    #[default]
+    Tower,
+    Inhibitor,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BuildingKill {
+    pub timestamp_ms: i64,
+    pub killer_id: i32,
+    pub assists: Vec<i32>,
+    /// 被摧毁建筑的所属队伍。
+    pub team_id: i32,
+    pub kind: BuildingKind,
+}
 
 /// Validates stable account identifiers without trimming or guessing identities.
 pub fn valid_capture_account(id: &str) -> bool {

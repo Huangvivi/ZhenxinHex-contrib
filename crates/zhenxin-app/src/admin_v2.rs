@@ -15,8 +15,9 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use zhenxin_core::{
-    AuditEntry, GuestSummary, MatchDetailResponse, MatchOverrideRequest, RatingRuleVersion,
-    RatingRun, ReviewItem, RunDiff, ScoringConfig,
+    is_v3, rule_algorithm, AuditEntry, GuestSummary, MatchDetailResponse, MatchOverrideRequest,
+    RatingAlgorithm, RatingRuleVersion, RatingRun, ReviewItem, RunDiff, ScoringConfig,
+    RATING_PROTOCOL,
 };
 
 const API: &str = "/api/v2/admin";
@@ -92,18 +93,20 @@ enum Op {
     Match(Game),
     Decision(Game, Option<bool>, String),
     Identity(Game, i32, Option<String>, String),
+    PrepareV3,
     Start(Option<ScoringConfig>, String),
+    StartV3(ScoringConfig, String),
     Inspect(String),
     Diff(String),
-    Publish(String, String),
-    Rollback(String, String),
+    Publish(String, String, String),
+    Rollback(String, RatingAlgorithm, String),
 }
 
 impl Op {
     fn writes(&self) -> bool {
         !matches!(
             self,
-            Self::List(_) | Self::Match(_) | Self::Inspect(_) | Self::Diff(_)
+            Self::List(_) | Self::Match(_) | Self::PrepareV3 | Self::Inspect(_) | Self::Diff(_)
         )
     }
 }
@@ -133,6 +136,7 @@ enum Reply {
     Audit(Vec<AuditEntry>),
     Match(Box<MatchDetailResponse>),
     Staged(Game, String),
+    PreparedV3(ScoringConfig),
     Run(Box<RatingRun>),
     Diff(String, RunDiff),
     Published(Box<RatingRun>),
@@ -176,11 +180,17 @@ fn parent(run: &RatingRun) -> Option<&str> {
         .filter(|id| !id.is_empty() && *id != run.id)
 }
 
-fn candidate_reply(run: RatingRun, target: Option<&str>) -> Result<Reply, ApiError> {
+fn candidate_reply(
+    run: RatingRun,
+    target: Option<&str>,
+    expected: Option<RatingAlgorithm>,
+) -> Result<Reply, ApiError> {
+    let algorithm = rule_algorithm(&run.rule_version);
     if run.id.is_empty()
         || target == Some(run.id.as_str())
         || parent(&run).is_none()
-        || !is_v2(&run.rule_version)
+        || algorithm.is_none()
+        || expected.is_some_and(|expected| algorithm != Some(expected))
         || run.active
         || !matches!(
             run.status.as_str(),
@@ -190,6 +200,78 @@ fn candidate_reply(run: RatingRun, target: Option<&str>) -> Result<Reply, ApiErr
         return Err(ApiError::other("未确认候选批次，请刷新批次列表核实"));
     }
     Ok(Reply::Run(Box::new(run)))
+}
+
+fn rating_body(reason: &str, config: Option<&ScoringConfig>) -> serde_json::Value {
+    let mut body = json!({"reason": reason, "ratingProtocol": RATING_PROTOCOL});
+    if let Some(config) = config {
+        body["config"] = json!(config);
+    }
+    body
+}
+
+const V3_DURATION_HINT: &str = "无法确认生效规则的最短时长，请在“评分规则”中核对草稿后试算";
+
+#[derive(Deserialize)]
+struct RuleDuration {
+    id: String,
+    active: bool,
+    config: Option<DurationConfig>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DurationConfig {
+    // 不能用 ScoringConfig 的反序列化默认值代替缺失的生效参数。
+    min_duration_secs: Option<i32>,
+}
+
+fn inherited_v3_rule(rules: &[RuleDuration]) -> Result<ScoringConfig, ApiError> {
+    let unavailable = || ApiError::other(V3_DURATION_HINT);
+    let mut active = rules.iter().filter(|rule| rule.active);
+    let rule = active.next().ok_or_else(unavailable)?;
+    if active.next().is_some() || (rule.id != "rating-v1" && rule_algorithm(&rule.id).is_none()) {
+        return Err(unavailable());
+    }
+    let duration = rule
+        .config
+        .as_ref()
+        .and_then(|cfg| cfg.min_duration_secs)
+        .ok_or_else(unavailable)?;
+    let default = ScoringConfig::v3();
+    let config = ScoringConfig {
+        min_duration_secs: duration.max(default.min_duration_secs),
+        ..default
+    };
+    config.validate().map_err(|_| unavailable())?;
+    Ok(config)
+}
+
+async fn read_v3_rule(client: &ServerClient) -> Result<ScoringConfig, ApiError> {
+    let rules: Vec<RuleDuration> = get(client, "rating-rules").await.map_err(|mut err| {
+        err.message = format!("{V3_DURATION_HINT}：{}", err.message);
+        err
+    })?;
+    inherited_v3_rule(&rules)
+}
+
+async fn start_rating_run(
+    client: &ServerClient,
+    config: Option<&ScoringConfig>,
+    reason: &str,
+) -> Result<Reply, ApiError> {
+    candidate_reply(
+        client
+            .request_json(
+                Method::POST,
+                &format!("{API}/rating-runs"),
+                Some(&rating_body(reason, config)),
+                true,
+            )
+            .await?,
+        None,
+        config.map(|cfg| cfg.algorithm),
+    )
 }
 
 fn validate_staged_decision(game: &Game, detail: &MatchDetailResponse) -> Result<(), ApiError> {
@@ -251,22 +333,15 @@ async fn request(client: &ServerClient, op: Op) -> Result<Reply, ApiError> {
             let summary = format!("{} / {} · 修正槽位 {slot} 的身份", game.0, game.1);
             Reply::Staged(game, summary)
         }
-        Op::Start(config, reason) => {
-            let mut body = json!({"reason":reason});
-            if let Some(cfg) = config {
-                body["config"] = json!(cfg);
+        Op::PrepareV3 => Reply::PreparedV3(read_v3_rule(client).await?),
+        Op::Start(config, reason) => start_rating_run(client, config.as_ref(), &reason).await?,
+        Op::StartV3(config, reason) => {
+            if read_v3_rule(client).await? != config {
+                return Err(ApiError::other(
+                    "生效规则的最短时长已变更，请重新打开 V3 第五版试算核对",
+                ));
             }
-            candidate_reply(
-                client
-                    .request_json(
-                        Method::POST,
-                        &format!("{API}/rating-runs"),
-                        Some(&body),
-                        true,
-                    )
-                    .await?,
-                None,
-            )?
+            start_rating_run(client, Some(&config), &reason).await?
         }
         Op::Inspect(id) => {
             let run: RatingRun = get(client, &run_path(&id)).await?;
@@ -279,28 +354,33 @@ async fn request(client: &ServerClient, op: Op) -> Result<Reply, ApiError> {
             let diff = get(client, &format!("{}/diff", run_path(&id))).await?;
             Reply::Diff(id, diff)
         }
-        Op::Publish(id, reason) => {
+        Op::Publish(id, rule, reason) => {
             let run: RatingRun = client
                 .request_json(
                     Method::POST,
                     &format!("{API}/{}/publish", run_path(&id)),
-                    Some(&json!({"reason":reason})),
+                    Some(&rating_body(&reason, None)),
                     true,
                 )
                 .await?;
-            if run.id != id || !run.active || run.status != "published" || !is_v2(&run.rule_version)
+            if run.id != id
+                || !run.active
+                || run.status != "published"
+                || run.rule_version != rule
+                || rule_algorithm(&run.rule_version).is_none()
             {
                 return Err(ApiError::other("未确认发布结果，请刷新批次列表核实"));
             }
             Reply::Published(Box::new(run))
         }
-        Op::Rollback(id, reason) => {
+        Op::Rollback(id, algorithm, reason) => {
             let path = format!("{API}/{}/rollback", run_path(&id));
             candidate_reply(
                 client
-                    .request_json(Method::POST, &path, Some(&json!({"reason":reason})), true)
+                    .request_json(Method::POST, &path, Some(&rating_body(&reason, None)), true)
                     .await?,
                 Some(&id),
+                Some(algorithm),
             )?
         }
     })
@@ -366,9 +446,18 @@ pub(crate) fn fields(c: &ScoringConfig) -> [String; 9] {
 
 fn parse_fields(v: [String; 9], base: &ScoringConfig) -> Result<ScoringConfig, String> {
     let invalid = |i: usize| format!("{}格式无效", RULE_LABELS[i]);
+    let min_duration_secs = v[0].trim().parse().map_err(|_| invalid(0))?;
+    if base.algorithm == RatingAlgorithm::V3 {
+        let config = ScoringConfig {
+            min_duration_secs,
+            ..ScoringConfig::v3()
+        };
+        config.validate()?;
+        return Ok(config);
+    }
     let num = |i: usize| v[i].trim().parse::<f64>().map_err(|_| invalid(i));
     let config = ScoringConfig {
-        min_duration_secs: v[0].trim().parse().map_err(|_| invalid(0))?,
+        min_duration_secs,
         outcome_min: num(1)?,
         outcome_max: num(2)?,
         personal_scale: num(3)?,
@@ -386,6 +475,7 @@ fn parse_fields(v: [String; 9], base: &ScoringConfig) -> Result<ScoringConfig, S
 #[derive(Clone)]
 pub(crate) enum Change {
     Start(Option<ScoringConfig>),
+    StartV3(ScoringConfig),
     Publish(String),
     Rollback(String),
     Decision(Game, Option<bool>),
@@ -402,6 +492,7 @@ impl Change {
         match self {
             Self::Start(None) => "按服务端候选规则与待发布变更创建历史试算".into(),
             Self::Start(Some(_)) => "使用以下规则创建历史试算".into(),
+            Self::StartV3(_) => "沿用生效规则的最短时长，创建 V3 第五版试算".into(),
             Self::Publish(id) => format!("发布批次 {id}，替换所有成员看到的正式榜"),
             Self::Rollback(id) => format!("以已发布批次 {id} 为目标，创建回退候选"),
             Self::Decision(Game(p, id), decision) => format!(
@@ -429,6 +520,7 @@ pub(crate) enum Action {
     Page(usize),
     LoadRule(ScoringConfig),
     EditRun,
+    PrepareV3,
     Inspect(String),
     Find,
     Open(Game),
@@ -444,8 +536,8 @@ pub(crate) enum Action {
     Bind(String, bool),
 }
 
-pub(crate) fn is_v2(version: &str) -> bool {
-    version == "rating-v2" || version.starts_with("rating-v2.")
+pub(crate) fn editable_rule(rule: &RatingRuleVersion) -> bool {
+    rule_algorithm(&rule.id) == Some(rule.config.algorithm) && rule.config.validate().is_ok()
 }
 
 #[derive(Default)]
@@ -456,11 +548,12 @@ pub(crate) struct Focus {
 
 impl Focus {
     pub fn pending(&self) -> bool {
-        matches!(self.run.status.as_str(), "queued" | "running")
+        rule_algorithm(&self.run.rule_version).is_some()
+            && matches!(self.run.status.as_str(), "queued" | "running")
     }
 
     pub fn can_preview(&self) -> bool {
-        is_v2(&self.run.rule_version)
+        rule_algorithm(&self.run.rule_version).is_some()
             && parent(&self.run).is_some()
             && matches!(self.run.status.as_str(), "ready" | "published")
     }
@@ -476,10 +569,13 @@ impl Focus {
             && self.run.id == id
             && self.run.status == "ready"
             && !self.run.active
-            && self.diff.is_some()
+            && self
+                .diff
+                .as_ref()
+                .is_some_and(|diff| !is_v3(&self.run.rule_version) || diff.v3.is_some())
     }
     pub fn rollback_target(&self, id: &str) -> bool {
-        is_v2(&self.run.rule_version)
+        rule_algorithm(&self.run.rule_version).is_some()
             && self.run.id == id
             && self.run.status == "published"
             && !self.run.active
@@ -519,6 +615,10 @@ fn set(input: &Entity<InputState>, value: impl Into<String>, window: &mut Window
 }
 
 impl AdminV2 {
+    pub(crate) fn draft_algorithm(&self) -> RatingAlgorithm {
+        self.base.algorithm
+    }
+
     pub(crate) fn new(window: &mut Window, cx: &mut Context<ZhenxinApp>) -> Self {
         let mut input =
             |hint: &'static str| cx.new(|cx| InputState::new(window, cx).placeholder(hint));
@@ -627,6 +727,13 @@ impl AdminV2 {
                 self.tab == Tab::Rules && !self.rules.is_empty() && cfg.validate().is_ok()
             }
             Change::Start(None) => self.tab == Tab::Runs && self.runs_loaded,
+            Change::StartV3(cfg) => {
+                self.tab == Tab::Runs
+                    && self.runs_loaded
+                    && self.focus.is_none()
+                    && cfg.algorithm == RatingAlgorithm::V3
+                    && cfg.validate().is_ok()
+            }
             Change::Delete(..) | Change::Unbind(..) => self.tab == Tab::Players,
         }
     }
@@ -798,8 +905,25 @@ impl ZhenxinApp {
         };
         let op = match change {
             Change::Start(cfg) => Op::Start(cfg, reason),
-            Change::Publish(id) => Op::Publish(id, reason),
-            Change::Rollback(id) => Op::Rollback(id, reason),
+            Change::StartV3(cfg) => Op::StartV3(cfg, reason),
+            Change::Publish(id) => {
+                let rule = self
+                    .admin_v2
+                    .focus
+                    .as_ref()
+                    .map(|f| f.run.rule_version.clone())
+                    .ok_or("未取得发布批次")?;
+                Op::Publish(id, rule, reason)
+            }
+            Change::Rollback(id) => {
+                let algorithm = self
+                    .admin_v2
+                    .focus
+                    .as_ref()
+                    .and_then(|f| rule_algorithm(&f.run.rule_version))
+                    .ok_or("不支持回退目标的评分规则")?;
+                Op::Rollback(id, algorithm, reason)
+            }
             Change::Decision(game, decision) => Op::Decision(game, decision, reason),
             Change::Identity(game, slot, subject, _) => Op::Identity(game, slot, subject, reason),
             Change::Unbind(puuid, player_id, _) => {
@@ -882,6 +1006,17 @@ impl ZhenxinApp {
                     std::array::from_fn(|i| self.admin_v2.inputs[i].read(cx).value().to_string());
                 let cfg = parse_fields(values, &self.admin_v2.base)?;
                 self.ask_admin(Change::Start(Some(cfg)), window, cx)?;
+            }
+            Action::PrepareV3 => {
+                if self.admin_v2.tab != Tab::Runs
+                    || !self.admin_v2.runs_loaded
+                    || self.admin_v2.loading
+                    || self.admin_v2.focus.is_some()
+                {
+                    return Err("请返回批次列表并刷新后重试".into());
+                }
+                self.admin_feedback = None;
+                self.send_admin(Op::PrepareV3);
             }
             Action::Inspect(id) => {
                 self.admin_feedback = None;
@@ -1048,10 +1183,15 @@ impl ZhenxinApp {
                 self.admin_v2.runs = runs;
                 self.admin_v2.runs_loaded = true;
             }
+            Reply::PreparedV3(cfg) => {
+                if let Err(err) = self.ask_admin(Change::StartV3(cfg), window, cx) {
+                    self.admin_feedback = Some((false, err));
+                }
+            }
             Reply::Rules(rules) => {
                 let cfg = rules
                     .iter()
-                    .find(|r| r.active && is_v2(&r.id) && r.config.validate().is_ok())
+                    .find(|r| r.active && editable_rule(r))
                     .map(|r| r.config.clone())
                     .unwrap_or_default();
                 self.admin_v2.load_rule(cfg, window, cx);
@@ -1297,6 +1437,35 @@ mod tests {
     }
 
     #[test]
+    fn v3_publication_requires_coverage_and_v1_is_read_only() {
+        let id = "synthetic-candidate";
+        let mut f = Focus {
+            run: run("ready"),
+            diff: None,
+        };
+        f.run.rule_version = "rating-v3.0".into();
+        f.accept_diff(id, RunDiff::default());
+        assert!(f.can_preview());
+        assert!(!f.publishable(id));
+        f.accept_diff(
+            id,
+            RunDiff {
+                v3: Some(Default::default()),
+                ..Default::default()
+            },
+        );
+        assert!(f.publishable(id));
+        f.run.status = "published".into();
+        assert!(f.rollback_target(id));
+        f.run.rule_version = "rating-v1.2".into();
+        assert!(!f.can_preview());
+        assert!(!f.rollback_target(id));
+        assert!(rule_algorithm("rating-v3.").is_none());
+        assert!(rule_algorithm("rating-v3.unknown").is_none());
+        assert_eq!(rule_algorithm("rating-v2"), Some(RatingAlgorithm::V2));
+    }
+
+    #[test]
     fn rollback_only_selects_historical_v2_and_creates_a_distinct_candidate() {
         let id = "synthetic-candidate";
         let mut f = Focus {
@@ -1311,12 +1480,132 @@ mod tests {
         f.run.rule_version = "rating-v1".into();
         assert!(!f.rollback_target(id));
 
-        assert!(candidate_reply(run("queued"), Some("old-run")).is_ok());
-        assert!(candidate_reply(run("queued"), Some(id)).is_err());
-        assert!(candidate_reply(run("published"), None).is_err());
+        assert!(candidate_reply(run("queued"), Some("old-run"), Some(RatingAlgorithm::V2)).is_ok());
+        assert!(candidate_reply(run("queued"), Some(id), None).is_err());
+        assert!(candidate_reply(run("queued"), None, Some(RatingAlgorithm::V3)).is_err());
+        assert!(candidate_reply(run("published"), None, None).is_err());
         let mut invalid = run("queued");
         invalid.parent_id = Some(id.into());
-        assert!(candidate_reply(invalid, None).is_err());
+        assert!(candidate_reply(invalid, None, None).is_err());
+        let mut v1 = run("queued");
+        v1.rule_version = "rating-v1".into();
+        assert!(candidate_reply(v1, None, None).is_err());
+    }
+
+    #[tokio::test]
+    async fn rating_writes_send_top_level_protocol_and_keep_publish_and_rollback_separate() {
+        use axum::{
+            routing::{get, post},
+            Json, Router,
+        };
+        use serde_json::Value;
+
+        let duration = std::sync::Arc::new(std::sync::atomic::AtomicI32::new(720));
+        let server_duration = duration.clone();
+        let app = Router::new()
+            .route("/api/v2/admin/rating-rules", get(move || async move {
+                Json(json!([
+                    {"id": "rating-v3.0", "active": false, "config": {"minDurationSecs": 420}},
+                    {"id": "rating-v2.2", "active": true, "config": {"minDurationSecs": server_duration.load(Ordering::Relaxed)}}
+                ]))
+            }))
+            .route(
+                "/api/v2/admin/rating-runs",
+                post(|Json(body): Json<Value>| async move {
+                    assert_eq!(body.get("ratingProtocol"), Some(&json!(3)));
+                    assert_eq!(body.get("reason"), Some(&json!("试算")));
+                    assert_eq!(body["config"]["algorithm"], "v3");
+                    assert_eq!(body["config"]["minDurationSecs"], 720);
+                    let mut result = run("queued");
+                    result.rule_version = "rating-v3.0".into();
+                    Json(result)
+                }),
+            )
+            .route(
+                "/api/v2/admin/rating-runs/synthetic-candidate/publish",
+                post(|Json(body): Json<Value>| async move {
+                    assert_eq!(body, json!({"ratingProtocol": 3, "reason": "发布"}));
+                    let mut result = run("published");
+                    result.rule_version = "rating-v3.0".into();
+                    result.active = true;
+                    Json(result)
+                }),
+            )
+            .route(
+                "/api/v2/admin/rating-runs/old-v2/rollback",
+                post(|Json(body): Json<Value>| async move {
+                    assert_eq!(body, json!({"ratingProtocol": 3, "reason": "回退"}));
+                    let mut result = run("ready");
+                    result.id = "synthetic-rollback".into();
+                    Json(result)
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = ServerClient::loopback(listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let Reply::PreparedV3(config) = request(&client, Op::PrepareV3).await.unwrap() else {
+            panic!("未返回继承的第五版规则");
+        };
+        assert_eq!(config.min_duration_secs, 720);
+        duration.store(900, Ordering::Relaxed);
+        let err = request(&client, Op::StartV3(config.clone(), "试算".into()))
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("最短时长已变更"));
+        duration.store(720, Ordering::Relaxed);
+        let start = request(&client, Op::StartV3(config, "试算".into()))
+            .await
+            .unwrap();
+        assert!(matches!(start, Reply::Run(r) if is_v3(&r.rule_version) && !r.active));
+        let publish = request(
+            &client,
+            Op::Publish(
+                "synthetic-candidate".into(),
+                "rating-v3.0".into(),
+                "发布".into(),
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(publish, Reply::Published(r) if r.active));
+        let rollback = request(
+            &client,
+            Op::Rollback("old-v2".into(), RatingAlgorithm::V2, "回退".into()),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(rollback, Reply::Run(r) if r.id == "synthetic-rollback" && !r.active));
+        server.abort();
+    }
+
+    #[test]
+    fn v3_shortcut_requires_one_active_rule_with_an_explicit_duration() {
+        let read = |values| {
+            let rules: Vec<RuleDuration> = serde_json::from_value(values).unwrap();
+            inherited_v3_rule(&rules)
+        };
+        let active =
+            |id, seconds| json!({"id": id, "active": true, "config": {"minDurationSecs": seconds}});
+        assert_eq!(
+            read(json!([active("rating-v3.2", 800)]))
+                .unwrap()
+                .min_duration_secs,
+            800
+        );
+        assert_eq!(
+            read(json!([active("rating-v1", 300)])).unwrap(),
+            ScoringConfig::v3()
+        );
+        for data in [
+            json!([]),
+            json!([{"id":"rating-v2", "active":false, "config":{"minDurationSecs": 600}}]),
+            json!([{"id":"rating-v2", "active":true, "config":{}}]),
+            json!([active("rating-v2", 600), active("rating-v3.0", 420)]),
+            json!([active("rating-v2", 86401)]),
+        ] {
+            assert_eq!(read(data).unwrap_err().message, V3_DURATION_HINT);
+        }
     }
 
     #[test]
@@ -1351,5 +1640,35 @@ mod tests {
         assert!(checked_reason(" \t ").is_err());
         assert!(checked_reason(&"中".repeat(500)).is_ok());
         assert!(checked_reason(&"中".repeat(501)).is_err());
+    }
+
+    #[test]
+    fn v3_drafts_only_apply_duration_and_require_matching_version_metadata() {
+        let base = ScoringConfig::v3();
+        let mut values = fields(&base);
+        values[0] = "600".into();
+        values[6] = "NaN".into();
+        let cfg = parse_fields(values.clone(), &base).unwrap();
+        assert_eq!(
+            cfg,
+            ScoringConfig {
+                min_duration_secs: 600,
+                ..ScoringConfig::v3()
+            }
+        );
+        let mut rule = RatingRuleVersion {
+            id: "rating-v3.0".into(),
+            config: cfg,
+            active: true,
+        };
+        assert!(editable_rule(&rule));
+        rule.config = ScoringConfig::default();
+        assert!(!editable_rule(&rule));
+        values[0] = "419".into();
+        assert!(parse_fields(values, &base).is_err());
+        assert_eq!(
+            rating_body("试算", None),
+            json!({"reason": "试算", "ratingProtocol": 3})
+        );
     }
 }

@@ -87,11 +87,13 @@ pub fn pending_profile(db: &Connection, id: &str) -> Result<bool> {
 
 pub fn rule_id(db: &Connection, cfg: &ScoringConfig) -> Result<String> {
     cfg.validate().map_err(ApiError::Bad)?;
+    let family = cfg.algorithm.family();
+    let pattern = format!("{family}.%");
     let json = serde_json::to_string(cfg)?;
     if let Some(id) = db
         .query_row(
-            "SELECT id FROM rating_rule_versions WHERE config_json=?1 AND id LIKE 'rating-v2%'",
-            [&json],
+            "SELECT id FROM rating_rule_versions WHERE config_json=?1 AND (id=?2 OR id LIKE ?3)",
+            params![json, family, pattern],
             |r| r.get(0),
         )
         .optional()?
@@ -99,11 +101,11 @@ pub fn rule_id(db: &Connection, cfg: &ScoringConfig) -> Result<String> {
         return Ok(id);
     }
     let index: i64 = db.query_row(
-        "SELECT count(*) FROM rating_rule_versions WHERE id LIKE 'rating-v2%'",
-        [],
+        "SELECT count(*) FROM rating_rule_versions WHERE id=?1 OR id LIKE ?2",
+        [family, &pattern],
         |r| r.get(0),
     )?;
-    let id = format!("rating-v2.{index}");
+    let id = format!("{family}.{index}");
     db.execute(
         "INSERT INTO rating_rule_versions VALUES(?1,?2,?3)",
         params![id, json, now()],
@@ -684,6 +686,8 @@ pub fn comparison(db: &Connection, before: &str, after: &str) -> Result<RunDiff>
                 after_mvp: b.mvp_count,
                 before_svp: a.svp_count,
                 after_svp: b.svp_count,
+                before_streak_points: a.streak_points,
+                after_streak_points: b.streak_points,
                 identity_changed,
             });
         }
@@ -878,11 +882,57 @@ fn restore_people(db: &Connection, run: &str) -> Result<()> {
     Ok(())
 }
 
+/// 以候选自己的战报修订核对胜负，不能读取仍在生效的旧投影。
+/// 同时检查两个查询入口的贡献副本和每局的整数分池，损坏时拒绝切榜。
+fn invalid_v3_pool(db: &Connection, run: &str) -> Result<bool> {
+    let invalid = db.query_row(
+        "WITH movements AS (
+           SELECT e.platform_id, e.game_id, json_extract(p.value,'$.win') AS won,
+                  json_extract(e.delta_json,'$.delta') AS movement,
+                  json_extract(e.delta_json,'$.event.v3.teamPool') AS pool,
+                  json_extract(e.delta_json,'$.event.v3.commonBase') AS base,
+                  json_extract(e.delta_json,'$.event.v3.adjustment') AS adjustment,
+                  (json_extract(e.delta_json,'$.contribution') IS c.contribution_json
+                    AND (c.contribution_json IS NULL OR json_type(c.contribution_json,'$.v3') IS 'object')) AS consistent
+           FROM match_decisions d JOIN match_revisions r ON r.id=d.revision_id
+           JOIN json_each(r.payload_json,'$.participants') p
+           JOIN rating_events e ON e.run_id=d.run_id AND e.platform_id=d.platform_id
+               AND e.game_id=d.game_id AND e.participant_id=json_extract(p.value,'$.participantId')
+           LEFT JOIN match_contributions c ON c.run_id=e.run_id AND c.platform_id=e.platform_id
+               AND c.game_id=e.game_id AND c.participant_id=e.participant_id
+           WHERE d.run_id=?1 AND d.rated=1
+         ) SELECT EXISTS(
+           SELECT 1 FROM movements GROUP BY platform_id,game_id
+           HAVING count(*)!=10 OR sum(won)!=5 OR min(consistent)!=1
+              OR count(movement)!=10 OR count(pool)!=10 OR count(base)!=10 OR count(adjustment)!=10
+              OR max(abs(movement))>52 OR max(abs(adjustment))>0.30
+              OR min(base)<0 OR max(base)>40 OR min(base)!=max(base)
+              OR min(pool)!=max(pool) OR min(pool)!=round(5*min(base))
+              OR min(iif(won,movement,-movement))<0 OR sum(movement)!=0
+              OR sum(movement) FILTER (WHERE won)!=min(pool))",
+        [run],
+        |r| r.get(0),
+    )?;
+    Ok(invalid)
+}
+
 /// 最后一次比较父批次和输入版本、检查明细完整性、刷新正式投影和指针在同一写事务。
 pub fn activate(db: &Connection, run: &str, reason: &str) -> Result<()> {
     check_reason(reason)?;
     let current = active(db)?;
-    let kind:String=db.query_row("SELECT kind FROM rating_runs WHERE id=?1 AND parent_id=?2 AND input_revision=?3 AND status='ready'",params![run,current.id,current.revision],|r|r.get(0)).optional()?.ok_or(ApiError::Conflict)?;
+    let (kind, rule): (String, String) = db
+        .query_row(
+            "SELECT kind,rule_version FROM rating_runs
+             WHERE id=?1 AND parent_id=?2 AND input_revision=?3 AND status='ready'",
+            params![run, current.id, current.revision],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?
+        .ok_or(ApiError::Conflict)?;
+    let config = db::rule(db, &rule)?;
+    if rule_algorithm(&rule) != Some(config.algorithm) || config.validate().is_err() {
+        return Err(ApiError::Bad("候选评分规则与版本不一致，未发布".into()));
+    }
     let manual = kind == "manual";
     let restore = kind == "restore";
     // 不能只校验“已有的十人事件”：整场缺失、缺贡献或快照与场次不符也必须拒发。
@@ -915,6 +965,9 @@ pub fn activate(db: &Connection, run: &str, reason: &str) -> Result<()> {
         [run], |r|r.get(0))?;
     if invalid {
         return Err(ApiError::Bad("候选批次不完整，未发布".into()));
+    }
+    if config.algorithm == RatingAlgorithm::V3 && invalid_v3_pool(db, run)? {
+        return Err(ApiError::Bad("V3 候选分池或贡献明细不一致，未发布".into()));
     }
     if restore {
         restore_people(db, run)?;

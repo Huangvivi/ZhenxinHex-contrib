@@ -2,7 +2,7 @@ use super::{GameInput, Seat};
 use std::collections::{HashMap, HashSet};
 use zhenxin_core::{
     valid_capture_account, ContributionQuality, FieldQuality, MatchDecision,
-    ParticipantRatingDelta, RatingStatus, ScoringConfig,
+    ParticipantRatingDelta, RatingAlgorithm, RatingStatus, ScoringConfig,
 };
 
 pub(super) fn resolve<'a>(
@@ -64,7 +64,9 @@ pub(super) fn decide(
     let red_roster = count(200);
     let (status, code) = classify(input, seats, config, blue_roster.min(red_roster));
     let mut reason_codes = vec![code.to_string()];
-    let recap = code == "NOT_5V5"
+    let v3 = config.algorithm == RatingAlgorithm::V3;
+    let recap = !v3
+        && code == "NOT_5V5"
         && matches!(seats.len(), 6 | 8)
         && equal_teams(seats)
         && evidence(input, seats).is_ok();
@@ -75,6 +77,9 @@ pub(super) fn decide(
             ContributionQuality::Unavailable
         } else {
             reason_codes.push("CRITICAL_STATS_UNAVAILABLE".into());
+            if v3 {
+                reason_codes.push("V3_OUTCOME_ONLY".into());
+            }
             ContributionQuality::OutcomeOnly
         }
     } else if seats
@@ -86,6 +91,23 @@ pub(super) fn decide(
     } else {
         ContributionQuality::Full
     };
+    if v3 && status == RatingStatus::Rated {
+        if seats
+            .iter()
+            .any(|s| !matches!(s.player.capture.time_ccing_others, Some(0..)))
+        {
+            reason_codes.push("CONTROL_UNAVAILABLE".into());
+        }
+        if crate::capture::verified_timeline(&input.game).is_none() {
+            reason_codes.push("TIMELINE_UNAVAILABLE".into());
+        } else {
+            match input.game.game_ended_in_surrender {
+                Some(true) => reason_codes.push("SURRENDER_CONFIRMED".into()),
+                None => reason_codes.push("SURRENDER_UNKNOWN".into()),
+                Some(false) => {}
+            }
+        }
+    }
     MatchDecision {
         status,
         reason_codes,

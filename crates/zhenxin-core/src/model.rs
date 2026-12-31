@@ -1,4 +1,7 @@
-use crate::{CaptureInfo, Contribution, MatchDecision, MatchHonor, RatingStatus, SkillEvent};
+use crate::{
+    CaptureInfo, Contribution, MatchDecision, MatchHonor, MatchTimeline, RatingAlgorithm,
+    RatingStatus, SkillEvent,
+};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -27,6 +30,9 @@ pub enum TeamSide {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct ScoringConfig {
+    // V2 按原字节序列匹配存量 config_json，避免重放时生成重复规则。
+    #[serde(skip_serializing_if = "RatingAlgorithm::is_v2")]
+    pub algorithm: RatingAlgorithm,
     pub min_roster_matches: usize,
     pub min_duration_secs: i32,
     pub perf_weight: f64,
@@ -43,6 +49,7 @@ pub struct ScoringConfig {
 impl Default for ScoringConfig {
     fn default() -> Self {
         Self {
+            algorithm: RatingAlgorithm::V2,
             min_roster_matches: 6,
             min_duration_secs: 420,
             perf_weight: 0.15,
@@ -59,9 +66,27 @@ impl Default for ScoringConfig {
 }
 
 impl ScoringConfig {
+    pub fn v3() -> Self {
+        Self {
+            algorithm: RatingAlgorithm::V3,
+            ..Self::default()
+        }
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if self.min_roster_matches != 6 || !(420..=86400).contains(&self.min_duration_secs) {
-            return Err("V2 要求两边各至少 3 人直接命中，最短时长须为 420 至 86400 秒".into());
+            return Err("要求两边各至少 3 人直接命中，最短时长须为 420 至 86400 秒".into());
+        }
+        if self.algorithm == RatingAlgorithm::V3 {
+            let canonical = Self {
+                min_duration_secs: self.min_duration_secs,
+                ..Self::v3()
+            };
+            return if self == &canonical {
+                Ok(())
+            } else {
+                Err("V3 第五版仅可修改最短时长，个人调幅固定为 ±30%".into())
+            };
         }
         if !(0.30..=0.50).contains(&self.outcome_min)
             || !(self.outcome_min..=0.50).contains(&self.outcome_max)
@@ -115,6 +140,9 @@ pub struct PlayerRating {
     pub wins_with_loss: usize,
     pub losses_with_gain: usize,
     pub above_expected: usize,
+    pub current_streak: usize,
+    pub best_streak: usize,
+    pub streak_points: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
@@ -215,6 +243,10 @@ pub struct IngestParticipant {
 pub struct MatchIngestPayload {
     #[serde(default)]
     pub collector_version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeline: Option<MatchTimeline>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub game_ended_in_surrender: Option<bool>,
     pub platform_id: String,
     pub game_id: i64,
     pub game_creation_ms: i64,
@@ -229,6 +261,8 @@ pub struct MatchIngestPayload {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct KnownIdsRequest {
+    #[serde(default)]
+    pub collector_version: u32,
     pub platform_id: String,
     pub game_ids: Vec<i64>,
 }

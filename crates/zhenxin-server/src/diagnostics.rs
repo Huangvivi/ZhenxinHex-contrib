@@ -14,8 +14,8 @@ use std::{
     path::Path,
 };
 use zhenxin_core::{
-    ContributionQuality, IngestParticipant, MatchIngestPayload, PlayerProfile, RatingStatus,
-    ScoringConfig,
+    ContributionQuality, IngestParticipant, MatchIngestPayload, PlayerProfile, RatingAlgorithm,
+    RatingStatus, ScoringConfig,
 };
 
 /// A consistent single-file copy only. immutable prevents even SQLite's read-only WAL
@@ -106,15 +106,65 @@ fn audit_copy(path: &Path) -> Result<Value> {
     if snapshot.games.len() != total {
         return Err(ApiError::Internal);
     }
+    let v2_cfg = v2_baseline(&db, &snapshot.config)?;
+    let v3_cfg = ScoringConfig {
+        min_duration_secs: snapshot.config.min_duration_secs,
+        ..ScoringConfig::v3()
+    };
     let (legacy_cfg, verification) = verify_legacy(&db)?;
     let comparison = compare(
         &snapshot.games,
         &snapshot.accounts,
         &snapshot.profiles,
-        &snapshot.config,
+        &v2_cfg,
+        &v3_cfg,
         &legacy_cfg,
     )?;
     Ok(json!({"schema":1,"v1_verification":verification,"comparison":comparison}))
+}
+
+fn v2_baseline(db: &Connection, candidate: &ScoringConfig) -> Result<ScoringConfig> {
+    if candidate.algorithm == RatingAlgorithm::V2 {
+        return Ok(candidate.clone());
+    }
+    // V3 has no V2 weights. Follow the active publication's ancestry, not a more
+    // recent draft (or another branch). Only the candidate's eligibility threshold carries over.
+    let mut run = Some(db::active(db)?.id);
+    let mut seen = HashSet::new();
+    let mut baseline = loop {
+        let Some(id) = run else {
+            break ScoringConfig::default();
+        };
+        if !seen.insert(id.clone()) {
+            return Err(ApiError::Internal);
+        }
+        let (parent, rule) = db.query_row(
+            "SELECT parent_id,rule_version FROM rating_runs WHERE id=?1 AND status='published'",
+            [id],
+            |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, String>(1)?)),
+        )?;
+        if rule != LEGACY {
+            let cfg = db::rule(db, &rule)?;
+            if cfg.algorithm == RatingAlgorithm::V2 {
+                cfg.validate().map_err(ApiError::Bad)?;
+                break cfg;
+            }
+        }
+        run = parent;
+    };
+    baseline.min_duration_secs = candidate.min_duration_secs;
+    Ok(baseline)
+}
+
+fn rule_report(cfg: &ScoringConfig) -> Result<Value> {
+    let mut value = serde_json::to_value(cfg)?;
+    // Algorithm is already implicit in the fixed report keys. No string values
+    // (including rule identifiers) belong in this anonymous report.
+    value
+        .as_object_mut()
+        .ok_or(ApiError::Internal)?
+        .retain(|_, v| v.is_number());
+    Ok(value)
 }
 
 #[derive(Default)]
@@ -390,12 +440,18 @@ impl Model {
         Ok(())
     }
 
-    fn report(&self) -> Value {
+    fn forecast_report(&self) -> Value {
         let groups: BTreeMap<_, _> = self.groups.iter().map(|(k, v)| (k, v.report())).collect();
         json!({"overall":self.all.report(),"groups":groups,
             "blue_probability_deciles":self.deciles.iter().map(Metrics::report).collect::<Vec<_>>(),
-            "sessions":self.sessions.iter().map(Metrics::report).collect::<Vec<_>>(),
-            "impact":(self.impact.wins+self.impact.losses>0).then(||self.impact.report())})
+            "sessions":self.sessions.iter().map(Metrics::report).collect::<Vec<_>>()})
+    }
+
+    fn report(&self) -> Value {
+        let mut report = self.forecast_report();
+        report["impact"] =
+            json!((self.impact.wins + self.impact.losses > 0).then(|| self.impact.report()));
+        report
     }
 }
 
@@ -486,6 +542,8 @@ struct Cohort {
     styles: Styles,
 }
 
+type RatedSample<'a> = (&'a MatchIngestPayload, &'a Sample, &'a GameResult);
+
 impl Cohort {
     fn add(&mut self, source: &MatchIngestPayload, result: &GameResult) -> Result<()> {
         let mut game = source.clone();
@@ -559,23 +617,51 @@ impl Cohort {
         self.games.push(game);
         Ok(())
     }
+
+    fn rated<'a>(
+        &'a self,
+        replay: &'a scoring::ReplayOutput,
+    ) -> Result<impl Iterator<Item = Result<RatedSample<'a>>>> {
+        let rated = || {
+            replay
+                .games
+                .iter()
+                .filter(|g| g.decision.status == RatingStatus::Rated)
+        };
+        if rated().count() != self.games.len() {
+            return Err(ApiError::Internal);
+        }
+        Ok(self
+            .games
+            .iter()
+            .zip(&self.samples)
+            .zip(rated())
+            .map(|((game, s), result)| {
+                if game.game_id != result.game_id
+                    || game.platform_id != result.platform_id
+                    || result.deltas.len() != 10
+                {
+                    return Err(ApiError::Internal);
+                }
+                Ok((game, s, result))
+            }))
+    }
+}
+
+fn team_range(teams: &[Vec<i32>; 2]) -> Result<f64> {
+    teams.iter().try_fold(0.0, |sum, team| {
+        let max = team.iter().max().ok_or(ApiError::Internal)?;
+        let min = team.iter().min().ok_or(ApiError::Internal)?;
+        Ok(sum + f64::from(*max) - f64::from(*min))
+    })
 }
 
 fn v2_model(cohort: &Cohort, replay: &scoring::ReplayOutput, cfg: &ScoringConfig) -> Result<Value> {
     let mut model = Model::default();
-    let mut rated = replay
-        .games
-        .iter()
-        .filter(|g| g.decision.status == RatingStatus::Rated);
     let mut weights = 0.0;
-    for (game, s) in cohort.games.iter().zip(&cohort.samples) {
-        let result = rated.next().ok_or(ApiError::Internal)?;
-        if game.game_id != result.game_id
-            || game.platform_id != result.platform_id
-            || result.deltas.len() != 10
-        {
-            return Err(ApiError::Internal);
-        }
+    let mut ranges = 0.0;
+    for entry in cohort.rated(replay)? {
+        let (game, s, result) = entry?;
         let pred = result
             .decision
             .prediction
@@ -588,6 +674,7 @@ fn v2_model(cohort: &Cohort, replay: &scoring::ReplayOutput, cfg: &ScoringConfig
         }
         model.predict(s, pred.blue_win_probability)?;
         weights += pred.outcome_weight;
+        let mut teams = [Vec::new(), Vec::new()];
         for d in &result.deltas {
             let e = d.event.as_ref().ok_or(ApiError::Internal)?;
             let p = game
@@ -597,20 +684,164 @@ fn v2_model(cohort: &Cohort, replay: &scoring::ReplayOutput, cfg: &ScoringConfig
                 .ok_or(ApiError::Internal)?;
             let clipped =
                 (e.personal_delta + e.outcome_delta).abs() > cfg.max_delta_mu * cfg.display_scale;
-            model.impact.add(
-                p.win,
-                d.delta.ok_or(ApiError::Internal)?,
-                e.personal_delta,
-                e.outcome_delta,
-                clipped,
-            )?;
+            let delta = d.delta.ok_or(ApiError::Internal)?;
+            teams[usize::from(p.team_id == 200)].push(delta);
+            model
+                .impact
+                .add(p.win, delta, e.personal_delta, e.outcome_delta, clipped)?;
         }
-    }
-    if rated.next().is_some() {
-        return Err(ApiError::Internal);
+        ranges += team_range(&teams)?;
     }
     let mut report = model.report();
     report["mean_outcome_weight"] = json!(mean(weights, model.all.n));
+    report["mean_team_delta_range"] = json!(mean(ranges, 2 * model.all.n));
+    Ok(report)
+}
+
+const V3_DOWNGRADES: [&str; 4] = [
+    "TIMELINE_UNAVAILABLE",
+    "CONTROL_UNAVAILABLE",
+    "CRITICAL_STATS_UNAVAILABLE",
+    "TURRETS_UNAVAILABLE",
+];
+
+#[derive(Default)]
+struct V3Summary {
+    downgrades: [usize; V3_DOWNGRADES.len()],
+    timeline_contribution_games: usize,
+    missing_contribution_events: usize,
+    bonus_events: usize,
+    late_eligible_games: usize,
+    late_games: usize,
+    late_events: usize,
+    ranges: f64,
+    events: usize,
+    wins_down: usize,
+    losses_up: usize,
+    over_cap: usize,
+    adjustment_violations: usize,
+    unbalanced_games: usize,
+    pool_mismatch_games: usize,
+    max_abs_delta: u32,
+    streak_bonus_events: usize,
+    streak_bonus_points: usize,
+    max_streak: usize,
+}
+
+impl V3Summary {
+    fn observe(&mut self, game: &MatchIngestPayload, result: &GameResult) -> Result<()> {
+        let outcome_only = result.decision.contribution_quality == ContributionQuality::OutcomeOnly;
+        for (code, count) in V3_DOWNGRADES.into_iter().zip(&mut self.downgrades) {
+            *count += usize::from(result.decision.reason_codes.iter().any(|c| c == code));
+        }
+        let mut teams = [Vec::new(), Vec::new()];
+        let mut verified = 0;
+        let mut late = 0;
+        let mut pool = None;
+        let mut pool_mismatch = false;
+        for d in &result.deltas {
+            let p = game
+                .participants
+                .iter()
+                .find(|p| p.participant_id == d.participant_id && p.puuid == d.subject_id)
+                .ok_or(ApiError::Internal)?;
+            let e = d
+                .event
+                .as_ref()
+                .and_then(|e| e.v3.as_ref())
+                .ok_or(ApiError::Internal)?;
+            let delta = d.delta.ok_or(ApiError::Internal)?;
+            let abs = delta.unsigned_abs();
+            self.events += 1;
+            self.wins_down += usize::from(p.win && delta < 0);
+            self.losses_up += usize::from(!p.win && delta > 0);
+            self.over_cap += usize::from(abs > 52);
+            self.adjustment_violations += usize::from(
+                !(-0.30..=0.30).contains(&e.adjustment) || (outcome_only && e.adjustment != 0.0),
+            );
+            self.max_abs_delta = self.max_abs_delta.max(abs);
+            self.streak_bonus_events += usize::from(e.streak_bonus > 0);
+            self.streak_bonus_points += e.streak_bonus;
+            self.max_streak = self.max_streak.max(e.streak);
+            teams[usize::from(p.team_id == 200)].push(delta);
+            let declared = (e.common_base, e.team_pool);
+            let shared = *pool.get_or_insert(declared);
+            pool_mismatch |= !(0.0..=40.0).contains(&e.common_base)
+                || (5.0 * e.common_base).round() != f64::from(e.team_pool)
+                || shared != declared;
+            if let Some(c) = &d.contribution {
+                let v3 = c.v3.as_ref().ok_or(ApiError::Internal)?;
+                verified += usize::from(v3.evidence.is_some());
+                late += usize::from(v3.late_penalty > 0.0);
+                self.bonus_events += usize::from(v3.event_bonus > 0.0);
+            } else {
+                self.missing_contribution_events += 1;
+            }
+        }
+        self.timeline_contribution_games += usize::from(verified == 10);
+        self.late_eligible_games +=
+            usize::from(verified == 10 && game.game_ended_in_surrender == Some(false));
+        self.late_games += usize::from(late > 0);
+        self.late_events += late;
+        self.ranges += team_range(&teams)?;
+        let [blue, red] = teams.map(|t| t.into_iter().map(i64::from).sum::<i64>());
+        self.unbalanced_games += usize::from(blue + red != 0);
+        let pool = i64::from(pool.ok_or(ApiError::Internal)?.1);
+        let expected_blue = if game.participants.iter().any(|p| p.team_id == 100 && p.win) {
+            pool
+        } else {
+            -pool
+        };
+        self.pool_mismatch_games +=
+            usize::from(pool_mismatch || blue != expected_blue || red != -expected_blue);
+        Ok(())
+    }
+
+    fn add_to_report(&self, games: usize, report: &mut Value) {
+        let downgrades: BTreeMap<_, _> = V3_DOWNGRADES.into_iter().zip(self.downgrades).collect();
+        report["mean_team_delta_range"] = json!(mean(self.ranges, 2 * games));
+        report["coverage"] = json!({
+            "downgrade_games": downgrades,
+            "verified_timeline_games": games - downgrades["TIMELINE_UNAVAILABLE"],
+            "timeline_contribution_games": self.timeline_contribution_games,
+            "missing_contribution_events": self.missing_contribution_events,
+            "event_bonus_events": self.bonus_events,
+            "late_penalty_eligible_games": self.late_eligible_games,
+            "late_penalty_games": self.late_games,
+            "late_penalty_events": self.late_events,
+        });
+        report["settlement"] = json!({
+            "events": self.events,
+            "wins_down": self.wins_down,
+            "losses_up": self.losses_up,
+            "over_cap_events": self.over_cap,
+            "adjustment_violations": self.adjustment_violations,
+            "max_abs_delta": self.max_abs_delta,
+            "unbalanced_games": self.unbalanced_games,
+            "pool_mismatch_games": self.pool_mismatch_games,
+            "streak_bonus_events": self.streak_bonus_events,
+            "streak_bonus_points": self.streak_bonus_points,
+            "max_streak": self.max_streak,
+        });
+    }
+}
+
+fn v3_model(cohort: &Cohort, replay: &scoring::ReplayOutput) -> Result<Value> {
+    let mut model = Model::default();
+    let mut summary = V3Summary::default();
+    for entry in cohort.rated(replay)? {
+        let (game, s, result) = entry?;
+        let pred = result
+            .decision
+            .prediction
+            .as_ref()
+            .ok_or(ApiError::Internal)?;
+        model.predict(s, pred.blue_win_probability)?;
+        summary.observe(game, result)?;
+    }
+    // V3's common pool and relative distribution are not V2 additive weights.
+    let mut report = model.forecast_report();
+    summary.add_to_report(model.all.n, &mut report);
     Ok(report)
 }
 
@@ -736,11 +967,12 @@ fn compare(
     games: &[GameInput],
     accounts: &HashMap<String, String>,
     profiles: &[PlayerProfile],
-    cfg: &ScoringConfig,
+    v2_cfg: &ScoringConfig,
+    v3_cfg: &ScoringConfig,
     legacy_cfg: &ScoringConfig,
 ) -> Result<Value> {
     let ids: Vec<_> = profiles.iter().map(|p| p.id.clone()).collect();
-    let dynamic = scoring::replay(games, accounts, &ids, cfg);
+    let dynamic = scoring::replay(games, accounts, &ids, v2_cfg);
     let mut ordered: Vec<_> = games.iter().map(|g| &g.game).collect();
     ordered.sort_by_key(|g| (g.game_creation_ms, g.game_id, &g.platform_id));
     let mut cohort = Cohort::default();
@@ -773,7 +1005,7 @@ fn compare(
         let variant = ScoringConfig {
             outcome_min: weight,
             outcome_max: weight,
-            ..cfg.clone()
+            ..v2_cfg.clone()
         };
         v2_model(
             &cohort,
@@ -786,19 +1018,81 @@ fn compare(
         "v1":legacy_model(&cohort,&original,legacy_cfg,false)?,
         "v1_residual_fix":legacy_model(&cohort,&fixed,legacy_cfg,true)?,
         "outcome_only":control(1.0)?,"fixed_70_30":control(0.30)?,
-        "dynamic_v2":v2_model(&cohort,&dynamic,cfg)?
+        "dynamic_v2":v2_model(&cohort,&dynamic,v2_cfg)?,
+        "v3":v3_model(&cohort,&scoring::replay(games,accounts,&ids,v3_cfg))?
     });
     Ok(
         json!({"input_games":games.len(),"rated_games":common.len(),"archived_games":archived,
         "review_games":review,"distinct_lineups":cohort.lineups.len(),
         "sessions":constant.sessions.len(),"models":models,"rank_changes_v1_to_v2":rank_changes(profiles,&original,&dynamic)?,
-        "v2_styles":cohort.styles.report(),"rules":{"dynamic":cfg,"legacy":legacy_cfg}}),
+        "v2_styles":cohort.styles.report(),"rules":{"dynamic":rule_report(v2_cfg)?,
+        "legacy":rule_report(legacy_cfg)?,"v3":{"minDurationSecs":v3_cfg.min_duration_secs}}}),
     )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn v3_audit_reports_direction_range_and_pool_violations() {
+        let mut game = MatchIngestPayload::default();
+        let mut result = GameResult {
+            platform_id: String::new(),
+            game_id: 0,
+            decision: zhenxin_core::MatchDecision {
+                status: RatingStatus::Rated,
+                contribution_quality: ContributionQuality::OutcomeOnly,
+                ..Default::default()
+            },
+            deltas: Vec::new(),
+        };
+        for (i, delta) in [-1, 53, 0, 0, 0, 1, -10, -10, -10, -10]
+            .into_iter()
+            .enumerate()
+        {
+            let slot = i as i32 + 1;
+            let subject = format!("fixture-{slot}");
+            game.participants.push(IngestParticipant {
+                participant_id: slot,
+                puuid: subject.clone(),
+                team_id: if i < 5 { 100 } else { 200 },
+                win: i < 5,
+                ..Default::default()
+            });
+            result.deltas.push(zhenxin_core::ParticipantRatingDelta {
+                participant_id: slot,
+                subject_id: subject,
+                delta: Some(delta),
+                event: Some(zhenxin_core::SkillEvent {
+                    v3: Some(zhenxin_core::SettlementV3 {
+                        common_base: 10.0,
+                        team_pool: 50,
+                        adjustment: if i == 0 { 0.10 } else { 0.0 },
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            });
+        }
+        let mut summary = V3Summary::default();
+        summary.observe(&game, &result).unwrap();
+        let mut report = json!({});
+        summary.add_to_report(1, &mut report);
+        assert_eq!(report["mean_team_delta_range"], 32.5);
+        assert_eq!(report["settlement"]["max_abs_delta"], 53);
+        for key in [
+            "wins_down",
+            "losses_up",
+            "over_cap_events",
+            "adjustment_violations",
+            "unbalanced_games",
+            "pool_mismatch_games",
+        ] {
+            assert_eq!(report["settlement"][key], 1, "{key}");
+        }
+    }
 
     #[test]
     fn audit_connection_cannot_write_even_with_query_only_disabled() {

@@ -8,9 +8,11 @@ use std::{
 };
 use tempfile::TempDir;
 use zhenxin_core::{
-    FieldQuality, IngestParticipant, MatchIngestPayload, RatingStatus, ScoringConfig,
+    BuildingKill, ChampionKill, FieldQuality, IngestParticipant, MatchIngestPayload, MatchTimeline,
+    RatingStatus, ScoringConfig,
 };
 use zhenxin_server::{
+    db,
     legacy_v1::{self, ReplayMatchInput},
     publication::{self, Change, LEGACY},
     scoring::{self, GameInput},
@@ -343,7 +345,7 @@ fn cli_reports_same_cohort_and_prior_forecasts_without_writing_or_identifying_re
     assert_eq!(compare["rules"]["legacy"]["minDurationSecs"], 300);
     assert_eq!(compare["rank_changes_v1_to_v2"]["ranked"], 10);
     let models = compare["models"].as_object().unwrap();
-    assert_eq!(models.len(), 6);
+    assert_eq!(models.len(), 7);
     for model in models.values() {
         assert_eq!(model["overall"]["games"], 12);
         near(&model["overall"]["blue_win_rate"], 10.0 / 12.0);
@@ -442,6 +444,240 @@ fn cli_reports_same_cohort_and_prior_forecasts_without_writing_or_identifying_re
     assert!(styles["svp_set_changes"].as_u64().unwrap() > 0);
 }
 
+fn with_final_fight(game: &mut MatchIngestPayload, surrender: bool) {
+    game.collector_version = 3;
+    game.game_ended_in_surrender = Some(surrender);
+    let winners: Vec<_> = game
+        .participants
+        .iter()
+        .filter(|p| p.win)
+        .map(|p| p.participant_id)
+        .collect();
+    let [killer_id, assister_id] = [winners[0], winners[1]];
+    let loser_team = game.participants.iter().find(|p| !p.win).unwrap().team_id;
+    let mut kills = Vec::new();
+    for p in &mut game.participants {
+        p.kills = if p.participant_id == killer_id { 5 } else { 0 };
+        p.assists = if p.participant_id == assister_id {
+            5
+        } else {
+            0
+        };
+        p.deaths = i32::from(!p.win);
+        p.capture.time_ccing_others = Some(24);
+        if !p.win {
+            kills.push(ChampionKill {
+                timestamp_ms: [455_000, 459_000, 462_000, 465_000, 469_000][kills.len()],
+                killer_id,
+                victim_id: p.participant_id,
+                assists: vec![assister_id],
+            });
+        }
+    }
+    game.timeline = Some(MatchTimeline {
+        end_ms: 500_000,
+        kills,
+        buildings: vec![BuildingKill {
+            timestamp_ms: 480_000,
+            killer_id,
+            team_id: loser_team,
+            ..Default::default()
+        }],
+    });
+}
+
+fn use_active_v3(db: &Connection, historical_v2: &ScoringConfig, v3: &ScoringConfig) {
+    // Only the publication metadata is needed by the reader. Leave the frozen
+    // V1 data and the staged identity/eligibility changes intact.
+    let mut parent = db::active(db).unwrap().id;
+    for (version, cfg) in [(2, historical_v2), (3, v3)] {
+        let id = format!("{MARKER}_V{version}_RUN");
+        let rule = publication::rule_id(db, cfg).unwrap();
+        db.execute(
+            "INSERT INTO rating_runs(id,parent_id,rule_version,input_revision,created_at,status,kind,reason)
+             VALUES(?1,?2,?3,1,?4,'published','manual',?1)",
+            params![id, parent, rule, START],
+        )
+        .unwrap();
+        parent = id;
+    }
+    db.execute("UPDATE rating_publications SET active_run_id=?1", [&parent])
+        .unwrap();
+    db.execute(
+        "UPDATE rating_change_sets SET published_run=?1 WHERE change_key='rules'",
+        [&parent],
+    )
+    .unwrap();
+    let unrelated = publication::rule_id(db, &ScoringConfig::default()).unwrap();
+    db.execute(
+        "INSERT INTO rating_runs(id,rule_version,input_revision,created_at,status,kind,reason)
+         VALUES(?1,?2,1,?3,'ready','manual',?1)",
+        params![format!("{MARKER}_UNRELATED_RUN"), unrelated, START + 1],
+    )
+    .unwrap();
+}
+
+#[test]
+fn cli_audits_v3_evidence_and_pool_without_reusing_v3_weights_for_v2() {
+    let (tmp, path, mut games, rules) = fixture();
+    let conn = Connection::open(&path).unwrap();
+    for i in [1, 2, 3, 5, 6] {
+        let g = games
+            .iter_mut()
+            .find(|g| g.game.game_id == GAME_ID_BASE + i)
+            .unwrap();
+        if i != 6 {
+            with_final_fight(&mut g.game, i == 2);
+        }
+        match i {
+            2 => {
+                g.game.participants[0].capture.time_ccing_others = None;
+                g.game.participants[0]
+                    .capture
+                    .total_time_crowd_control_dealt = Some(24);
+            }
+            3 => g.game.participants[0].capture.gold_earned = FieldQuality::Missing,
+            5 => g.game.timeline.as_mut().unwrap().end_ms += 5_000,
+            6 => g.game.game_duration = 450,
+            _ => {}
+        }
+        conn.execute(
+            "INSERT INTO match_revisions(platform_id,game_id,payload_json,created_at,active)
+             VALUES(?1,?2,?3,?4,0)",
+            params![
+                PLATFORM,
+                g.game.game_id,
+                serde_json::to_string(&g.game).unwrap(),
+                START
+            ],
+        )
+        .unwrap();
+        // Stage the revision without modifying the active (and V1-frozen) payload.
+        publication::stage(
+            &conn,
+            Change::Revision((PLATFORM.into(), g.game.game_id), conn.last_insert_rowid()),
+            "admin",
+            MARKER,
+        )
+        .unwrap();
+    }
+    let v3 = ScoringConfig {
+        min_duration_secs: 480,
+        ..ScoringConfig::v3()
+    };
+    use_active_v3(&conn, &rules, &v3);
+    close(conn);
+    let before = fs::read(&path).unwrap();
+    let output = run(&path);
+    assert!(output.status.success(), "{:?}", output);
+    assert!(output.stderr.is_empty());
+    assert_eq!(output.stdout, run(&path).stdout);
+    assert_eq!(fs::read(&path).unwrap(), before);
+    assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_no_strings(&report);
+    assert_eq!(report["v1_verification"]["consistent"], true);
+    let comparison = &report["comparison"];
+    assert_eq!(comparison["rated_games"], 11);
+    assert_eq!(comparison["rules"]["dynamic"]["minDurationSecs"], 480);
+    near(&comparison["rules"]["dynamic"]["displayScale"], 41.0);
+    near(&comparison["rules"]["dynamic"]["maxDeltaMu"], 0.35);
+    assert_eq!(comparison["rules"]["v3"], json!({"minDurationSecs": 480}));
+    let models = &comparison["models"];
+    for model in models.as_object().unwrap().values() {
+        assert_eq!(model["overall"]["games"], 11);
+        assert_eq!(model["groups"]["with_guest"]["games"], 1);
+    }
+    near(&models["outcome_only"]["mean_outcome_weight"], 1.0);
+    near(&models["fixed_70_30"]["mean_outcome_weight"], 0.30);
+    let results = &models["v3"];
+    assert!(results.get("mean_outcome_weight").is_none());
+    assert!(results.get("impact").is_none());
+    assert_eq!(
+        results["coverage"],
+        json!({
+            "downgrade_games": {
+                "TIMELINE_UNAVAILABLE": 8, "CONTROL_UNAVAILABLE": 8,
+                "CRITICAL_STATS_UNAVAILABLE": 2, "TURRETS_UNAVAILABLE": 1
+            },
+            "verified_timeline_games": 3, "timeline_contribution_games": 2,
+            "missing_contribution_events": 20, "event_bonus_events": 4,
+            "late_penalty_eligible_games": 1, "late_penalty_games": 1, "late_penalty_events": 1,
+        })
+    );
+    let settlement = &results["settlement"];
+    assert_eq!(settlement["events"], 110);
+    for key in [
+        "wins_down",
+        "losses_up",
+        "over_cap_events",
+        "adjustment_violations",
+        "unbalanced_games",
+        "pool_mismatch_games",
+    ] {
+        assert_eq!(settlement[key], 0, "{key}");
+    }
+    assert!(settlement["streak_bonus_events"].as_u64().unwrap() > 0);
+    assert!(settlement["streak_bonus_points"].as_u64().unwrap() > 0);
+    let v2 = ScoringConfig {
+        min_duration_secs: v3.min_duration_secs,
+        ..rules
+    };
+    assert_replay_metrics(&games, &v2, &models["dynamic_v2"]);
+    assert_replay_metrics(&games, &v3, results);
+}
+
+fn assert_replay_metrics(games: &[GameInput], cfg: &ScoringConfig, report: &Value) {
+    let ids: Vec<_> = (0..10).map(subject).collect();
+    let accounts = (0..=10).map(|i| (account(i), subject(i % 10))).collect();
+    let replay = scoring::replay(games, &accounts, &ids, cfg);
+    let payloads: HashMap<_, _> = games.iter().map(|g| (g.game.game_id, &g.game)).collect();
+    let mut brier = 0.0;
+    let mut loss = 0.0;
+    let mut ranges = 0;
+    let mut count = 0;
+    for g in replay
+        .games
+        .iter()
+        .filter(|g| g.decision.status == RatingStatus::Rated)
+    {
+        count += 1;
+        let source = payloads[&g.game_id];
+        let p = g.decision.prediction.as_ref().unwrap().blue_win_probability;
+        let blue_win = source
+            .participants
+            .iter()
+            .any(|p| p.team_id == 100 && p.win);
+        brier += (p - f64::from(blue_win)).powi(2);
+        loss -= if blue_win { p } else { 1.0 - p }.ln();
+        for side in [100, 200] {
+            let mut deltas: Vec<_> = source
+                .participants
+                .iter()
+                .filter(|p| p.team_id == side)
+                .map(|p| {
+                    g.deltas
+                        .iter()
+                        .find(|d| d.participant_id == p.participant_id)
+                        .unwrap()
+                        .delta
+                        .unwrap()
+                })
+                .collect();
+            deltas.sort_unstable();
+            assert_eq!(deltas.len(), 5);
+            ranges += deltas[4] - deltas[0];
+        }
+    }
+    assert_eq!(report["overall"]["games"], count);
+    near(&report["overall"]["brier"], brier / f64::from(count));
+    near(&report["overall"]["log_loss"], loss / f64::from(count));
+    near(
+        &report["mean_team_delta_range"],
+        f64::from(ranges) / f64::from(2 * count),
+    );
+}
+
 #[test]
 fn cli_returns_report_and_exit_three_for_legacy_mismatches() {
     let (_tmp, path, _, _) = fixture();
@@ -499,6 +735,11 @@ fn cli_handles_empty_v2_snapshot_and_rejects_unsafe_or_invalid_inputs() {
     );
     assert_eq!(report["comparison"]["rated_games"], 0);
     assert!(report["comparison"]["models"]["dynamic_v2"]["overall"]["brier"].is_null());
+    let v3 = &report["comparison"]["models"]["v3"];
+    assert!(v3["overall"]["brier"].is_null());
+    assert!(v3["mean_team_delta_range"].is_null());
+    assert_eq!(v3["coverage"]["verified_timeline_games"], 0);
+    assert_eq!(v3["settlement"]["events"], 0);
     assert_no_strings(&report);
     let help = cli(tmp.path(), &["--help"]);
     assert!(help.status.success());

@@ -324,23 +324,25 @@ async fn diff(State(db): State<Database>, Path(id): Path<String>) -> Result<Json
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct PreviewRequest {
     reason: String,
     config: Option<ScoringConfig>,
+    rating_protocol: Option<u32>,
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Rationale {
     reason: String,
+    rating_protocol: Option<u32>,
 }
 
 async fn queue(
     State(db): State<Database>,
     Json(req): Json<PreviewRequest>,
 ) -> Result<Json<RatingRun>> {
-    rating_jobs::queue(db, req.reason, req.config, None)
+    rating_jobs::queue(db, req.reason, req.config, None, req.rating_protocol)
         .await
         .map(Json)
 }
@@ -350,7 +352,7 @@ async fn rollback(
     Path(id): Path<String>,
     Json(req): Json<Rationale>,
 ) -> Result<Json<RatingRun>> {
-    rating_jobs::queue(db, req.reason, None, Some(id))
+    rating_jobs::queue(db, req.reason, None, Some(id), req.rating_protocol)
         .await
         .map(Json)
 }
@@ -360,7 +362,7 @@ async fn publish(
     Path(id): Path<String>,
     Json(req): Json<Rationale>,
 ) -> Result<Json<RatingRun>> {
-    db.run(move |c| rating_jobs::publish(c, &id, &req.reason))
+    db.run(move |c| rating_jobs::publish(c, &id, &req.reason, req.rating_protocol))
         .await
         .map(Json)
 }

@@ -767,7 +767,7 @@ pub fn render_settings_view(
             div()
                 .text_size(px(density.fs_xs))
                 .text_color(palette.text_muted)
-                .child("评分模型: V2 单局贡献分 + 个人/胜负动态权重长期能力"),
+                .child("评分规则：以服务端发布的批次为准，可在排行榜查看规则版本"),
         )
         .child(
             div()

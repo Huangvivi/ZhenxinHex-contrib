@@ -23,6 +23,7 @@ impl Database {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch(include_str!("../migrations/002_rating_v2.sql"))?;
         tx.execute_batch(include_str!("../migrations/003_client_accounts.sql"))?;
+        tx.execute_batch(include_str!("../migrations/004_timeline_backfill.sql"))?;
         crate::publication::bootstrap(&tx)?;
         tx.execute("UPDATE rating_runs SET status='failed', error='服务重启，需重新试算', finished_at=?1 WHERE status IN ('queued','running')", [now()])?;
         tx.commit()?;

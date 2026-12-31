@@ -5,7 +5,7 @@ ZhenxinHex 是一套面向熟人开黑与社区内战的纯 Rust 英雄联盟自
 ## Workspace 结构
 
 ```text
-Cargo.toml                  # 4-crate Workspace（edition 2021，v0.5.0）
+Cargo.toml                  # 4-crate Workspace（edition 2021，v0.6.0）
 crates/zhenxin-core/        # 共享 DTO、房间协议、七项荣誉与账号格式校验
 crates/zhenxin-lcu/         # 本地 LCU HTTP 客户端、好友列表、房间采集与混合图标缓存
 crates/zhenxin-server/      # Axum 0.8 + SQLite WAL 同步服务端、内存共享房间与 Dockerfile
@@ -21,7 +21,7 @@ crates/zhenxin-app/         # GPUI（gpui-kit 1.1.0）Windows 桌面客户端、
 ## 核心模块速查
 
 - **`zhenxin-core/src/`**：
-  - `model.rs`、`v2.rs`、`capture.rs`：前后端共享 JSON 契约（`serde(rename_all = "camelCase")`，含 `IngestParticipant.augments` 与采集证据）。
+  - `model.rs`、`v2.rs`、`v3.rs`、`capture.rs`：前后端共享 JSON 契约（`serde(rename_all = "camelCase")`，含时间线、采集证据与可选的第五版明细）。
   - `rooms.rs`：共享房间、分队方案、候补队列和会话协议类型。
   - `honors.rs`：完整 5v5 的七项全场荣誉计算（经济、补刀、击杀、助攻、承伤、控制时长与总治疗）。
 - **`zhenxin-lcu/src/`**：
@@ -46,7 +46,9 @@ crates/zhenxin-app/         # GPUI（gpui-kit 1.1.0）Windows 桌面客户端、
   - `ui/{titlebar,sidebar,dock,statusbar}.rs`：顶栏（舒适 `48 px` / 紧凑 `42 px`，含左侧栏开关、更新入口、右侧抽屉开关与外观切换）、左侧花名册栏（默认 `236 px`，范围 `188 px～360 px`，含搜索框与本机账号置顶）、右侧联动抽屉（默认 `268 px`，范围 `220 px～480 px`，含“房间”和“好友”）、底栏（舒适 `30 px` / 紧凑 `26 px`）。
   - `views/{record,match_detail,roster,room,admin,settings,honors}.rs`：各主视图、嵌入战绩页的对局详情和七项荣誉组件（`admin.rs` 仅在管理员密钥校验通过后显示）。
 
-## V2 评分与协作实现约定
+## 评分与协作实现约定
+
+- [V3 第五版](docs/RATING_V3.md) 在服务端按算法版本分派。升级不改变正式榜；V3 需管理员显式试算、核对与发布。事件、奖章和独立连胜奖励不参与能力调幅。
 
 - [评分规则与合成用例](docs/RATING_V2.md)是算法验收基准，[架构说明](docs/ARCHITECTURE.md)描述接口边界。业务统一使用 `/api/v2`，仅健康检查保留 `/api/health`。旧业务请求返回 `426`，不做客户端降级算分。
 - 桌面端只负责采集、上传、交互与缓存。不要在客户端本地生成贡献、奖章、能力、排行、胜率或分组。登录、切号和登记不自动入册；断网只看快照和选人。异步响应须核对房间、请求与批次。

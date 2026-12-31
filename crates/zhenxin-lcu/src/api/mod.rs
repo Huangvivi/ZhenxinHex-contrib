@@ -1,5 +1,6 @@
 pub mod friends;
 pub mod game_detail;
+mod game_timeline;
 pub mod lobby;
 pub mod match_history;
 pub mod model;

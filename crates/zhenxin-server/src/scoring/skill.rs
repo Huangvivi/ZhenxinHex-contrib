@@ -177,6 +177,7 @@ pub(super) fn settle(
             delta.score_after = Some(after.display_score);
             delta.delta = Some(after.last_delta);
             delta.event = Some(SkillEvent {
+                v3: None,
                 mu_before: before.mu,
                 sigma_before: before.sigma,
                 mu_after: after.mu,

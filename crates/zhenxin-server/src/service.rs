@@ -310,32 +310,55 @@ pub fn unbind(db: &Connection, puuid: &str, expected_player_id: &str) -> Result<
     Ok(())
 }
 
-const MAX_BACKFILL_ATTEMPTS: i64 = 3;
+const MAX_DETAIL_BACKFILL_ATTEMPTS: i64 = 3;
+const MAX_TIMELINE_BACKFILL_ATTEMPTS: i64 = 3;
 
 pub fn known(db: &Connection, req: KnownIdsRequest) -> Result<KnownIdsResponse> {
     let platform = lobby::platform(&req.platform_id)?;
-    let mut stmt=db.prepare_cached("SELECT m.raw_detail_json,coalesce(a.attempts,0) FROM matches m LEFT JOIN backfill_attempts a USING(platform_id,game_id)
-      WHERE m.platform_id=?1 AND m.game_id=?2")?;
+    let mut stmt = db.prepare_cached(
+        "SELECT m.raw_detail_json,coalesce(a.attempts,0),coalesce(t.attempts,0)
+         FROM matches m LEFT JOIN backfill_attempts a USING(platform_id,game_id)
+         LEFT JOIN timeline_backfill_attempts t USING(platform_id,game_id)
+         WHERE m.platform_id=?1 AND m.game_id=?2",
+    )?;
     let mut seen = HashSet::new();
     let mut known_game_ids = Vec::new();
     for id in req.game_ids {
         if !seen.insert(id) {
             continue;
         }
-        if let Some((raw, attempts)) = stmt
+        if let Some((raw, detail_attempts, timeline_attempts)) = stmt
             .query_row(params![platform, id], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
             })
             .optional()?
         {
-            if attempts >= MAX_BACKFILL_ATTEMPTS
-                || !capture::needs_backfill(&serde_json::from_str(&raw)?)
-            {
+            let game = serde_json::from_str(&raw)?;
+            let detail =
+                detail_attempts < MAX_DETAIL_BACKFILL_ATTEMPTS && capture::needs_backfill(&game);
+            let timeline = timeline_attempts < MAX_TIMELINE_BACKFILL_ATTEMPTS
+                && capture::needs_timeline_backfill(&game, req.collector_version);
+            if !(detail || timeline) || backfill_blocked(db, &platform, id)? {
                 known_game_ids.push(id);
             }
         }
     }
     Ok(KnownIdsResponse { known_game_ids })
+}
+
+fn backfill_blocked(db: &Connection, platform: &str, game: i64) -> Result<bool> {
+    Ok(pending_game(db, platform, game)? || has_ingest_conflict(db, platform, game)?)
+}
+
+fn has_ingest_conflict(db: &Connection, platform: &str, game: i64) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM ingest_conflicts WHERE platform_id=?1 AND game_id=?2 AND resolved_at IS NULL)",
+        params![platform, game], |r| r.get(0),
+    )?)
 }
 
 fn validate(g: &mut MatchIngestPayload) -> Result<()> {
@@ -350,7 +373,9 @@ fn validate(g: &mut MatchIngestPayload) -> Result<()> {
     {
         return Err(ApiError::Conflict);
     }
-    capture::validate_report(g).map_err(|message| ApiError::Bad(message.into()))
+    capture::validate_report(g).map_err(|message| ApiError::Bad(message.into()))?;
+    capture::normalize_timeline(g);
+    Ok(())
 }
 
 fn insert_game(db: &Connection, g: &MatchIngestPayload, by: Option<&str>) -> Result<i64> {
@@ -452,6 +477,8 @@ pub fn ingest(db: &Connection, mut req: IngestRequest) -> Result<IngestResponse>
     };
     let mut automatic = false;
     let mut refresh_stats = HashSet::new();
+    // 同一请求中的重复战报不是额外的采集尝试。
+    let mut timeline_attempts = HashSet::new();
     for game in req.matches {
         let key = (game.platform_id.clone(), game.game_id);
         let existing = db
@@ -463,8 +490,20 @@ pub fn ingest(db: &Connection, mut req: IngestRequest) -> Result<IngestResponse>
             .optional()?;
         if let Some(raw) = existing {
             let old: MatchIngestPayload = serde_json::from_str(&raw)?;
-            if capture::needs_backfill(&old) {
-                db.execute("INSERT INTO backfill_attempts VALUES(?1,?2,1) ON CONFLICT(platform_id,game_id) DO UPDATE SET attempts=min(attempts+1,?3)",params![key.0,key.1,MAX_BACKFILL_ATTEMPTS])?;
+            let detail = capture::needs_backfill(&old);
+            let timeline = capture::needs_timeline_backfill(&old, game.collector_version);
+            if (detail || timeline) && !backfill_blocked(db, &key.0, key.1)? {
+                if detail {
+                    db.execute("INSERT INTO backfill_attempts VALUES(?1,?2,1) ON CONFLICT(platform_id,game_id) DO UPDATE SET attempts=min(attempts+1,?3)",params![key.0,key.1,MAX_DETAIL_BACKFILL_ATTEMPTS])?;
+                }
+                if timeline && timeline_attempts.insert(key.clone()) {
+                    db.execute(
+                        "INSERT INTO timeline_backfill_attempts(platform_id,game_id,attempts)
+                         VALUES(?1,?2,1) ON CONFLICT(platform_id,game_id) DO UPDATE
+                         SET attempts=attempts+1 WHERE attempts<?3",
+                        params![key.0, key.1, MAX_TIMELINE_BACKFILL_ATTEMPTS],
+                    )?;
+                }
             }
             let staged = pending.get(&key);
             let merge = if let Some(id) = staged {
@@ -523,7 +562,7 @@ pub fn ingest(db: &Connection, mut req: IngestRequest) -> Result<IngestResponse>
                         db,
                         Change::Revision(key.clone(), revision),
                         "system",
-                        "补传影响历史评分或参赛身份",
+                        "补传影响历史评分或参赛身份的证据",
                     )?;
                     pending.insert(key, revision);
                     result.pending_review += 1;
@@ -763,10 +802,7 @@ pub fn detail(
     {
         decision.reason_codes.push("PENDING_HISTORY".into());
     }
-    if role == AuthRole::Admin && db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM ingest_conflicts WHERE platform_id=?1 AND game_id=?2 AND resolved_at IS NULL)",
-        params![p,game], |r| r.get::<_,bool>(0),
-    )? {
+    if role == AuthRole::Admin && has_ingest_conflict(db, &p, game)? {
         decision.reason_codes.push("INGEST_CONFLICT".into());
     }
     let mut deltas = HashMap::new();

@@ -1,8 +1,12 @@
 //! 重复战报只补证据，调用方负责保存冲突、限制重试次数和审核评分变更。
+mod timeline;
+
 use std::collections::{HashMap, HashSet};
-use zhenxin_core::{
-    valid_capture_account, FieldQuality, IngestParticipant, MatchIngestPayload, COLLECTOR_VERSION,
-};
+pub use timeline::verified_timeline;
+use zhenxin_core::{valid_capture_account, FieldQuality, IngestParticipant, MatchIngestPayload};
+
+const DETAIL_COLLECTOR_VERSION: u32 = 2;
+const TIMELINE_COLLECTOR_VERSION: u32 = 3;
 
 #[derive(Debug, PartialEq)]
 pub enum MergeResult {
@@ -16,7 +20,7 @@ pub fn needs_backfill(game: &MatchIngestPayload) -> bool {
     let kiwi = game.game_mode.eq_ignore_ascii_case("KIWI") || game.queue_id == 3270;
     // 旧版只在整场没有强化时重采。V2 已尝试获取的可选字段（包括
     // 控制、护盾和空强化槽）可能永远没有，不能据此反复拉取。
-    if game.collector_version < COLLECTOR_VERSION
+    if game.collector_version < DETAIL_COLLECTOR_VERSION
         && (kiwi || game.game_mode.eq_ignore_ascii_case("CHERRY") || game.queue_id == 1700)
         && !game.participants.is_empty()
         && !game
@@ -26,28 +30,7 @@ pub fn needs_backfill(game: &MatchIngestPayload) -> bool {
     {
         return true;
     }
-    game.game_mode.eq_ignore_ascii_case("KIWI")
-        && game.queue_id == 3270
-        && game.map_id == 12
-        && game.game_duration >= 420
-        && game.participants.len() == 10
-        && game
-            .participants
-            .iter()
-            .filter(|p| p.team_id == 100)
-            .count()
-            == 5
-        && game
-            .participants
-            .iter()
-            .filter(|p| p.team_id == 200)
-            .count()
-            == 5
-        && !game
-            .participants
-            .iter()
-            .any(|p| p.capture.early_surrender.available() && p.early_surrender)
-        && (game.game_type.is_empty() || game.game_type.eq_ignore_ascii_case("CUSTOM_GAME"))
+    backfill_candidate(game)
         && (game.game_type.is_empty()
             || game.participants.iter().any(|p| {
                 let c = &p.capture;
@@ -66,6 +49,40 @@ pub fn needs_backfill(game: &MatchIngestPayload) -> bool {
                     ]
                     .contains(&FieldQuality::Missing)
             }))
+}
+
+fn full_teams(game: &MatchIngestPayload) -> bool {
+    game.participants.len() == 10
+        && [100, 200].into_iter().all(|team| {
+            game.participants
+                .iter()
+                .filter(|p| p.team_id == team)
+                .count()
+                == 5
+        })
+}
+
+fn backfill_candidate(game: &MatchIngestPayload) -> bool {
+    game.game_mode.eq_ignore_ascii_case("KIWI")
+        && game.queue_id == 3270
+        && game.map_id == 12
+        && game.game_duration >= 420
+        && full_teams(game)
+        && !game
+            .participants
+            .iter()
+            .any(|p| p.capture.early_surrender.available() && p.early_surrender)
+        && (game.game_type.is_empty() || game.game_type.eq_ignore_ascii_case("CUSTOM_GAME"))
+}
+
+pub(crate) fn needs_timeline_backfill(game: &MatchIngestPayload, collector_version: u32) -> bool {
+    collector_version >= TIMELINE_COLLECTOR_VERSION
+        && backfill_candidate(game)
+        && verified_timeline(game).is_none()
+}
+
+pub(crate) fn normalize_timeline(game: &mut MatchIngestPayload) {
+    timeline::normalize(game);
 }
 
 /// 只检查上报结构，不替代资格判定。证据不完整、不支持的模式和
@@ -192,6 +209,15 @@ fn try_merge(
                 return Err("队伍胜负不一致".into());
             }
         }
+    }
+    scoring |= timeline::merge(old, new, &mut game)?;
+    match (old.game_ended_in_surrender, new.game_ended_in_surrender) {
+        (Some(a), Some(b)) if a != b => return Err("普通投降证据冲突".into()),
+        (None, Some(value)) => {
+            game.game_ended_in_surrender = Some(value);
+            scoring = true;
+        }
+        _ => {}
     }
     Ok((game, scoring))
 }
@@ -325,13 +351,19 @@ fn merge_player(p: &mut IngestParticipant, src: &IngestParticipant) -> Result<bo
         total_damage_to_champions, total_damage_taken, damage_to_turrets);
     stats!(false; total_heal, total_minions_killed, neutral_minions_killed);
     let (a, b) = (&mut p.capture, &src.capture);
+    if let Some(value) = b.time_ccing_others {
+        if a.time_ccing_others.is_some_and(|v| v != value) {
+            return Err("timeCCingOthers");
+        }
+        scoring |= a.time_ccing_others.is_none();
+        a.time_ccing_others = Some(value);
+    }
     for (target, incoming) in [
         (&mut a.total_heals_on_teammates, b.total_heals_on_teammates),
         (
             &mut a.total_damage_shielded_on_teammates,
             b.total_damage_shielded_on_teammates,
         ),
-        (&mut a.time_ccing_others, b.time_ccing_others),
         (
             &mut a.total_time_crowd_control_dealt,
             b.total_time_crowd_control_dealt,
@@ -339,7 +371,7 @@ fn merge_player(p: &mut IngestParticipant, src: &IngestParticipant) -> Result<bo
     ] {
         if let Some(value) = incoming {
             if target.is_some_and(|v| v != value) {
-                return Err("队友治疗、护盾或控制统计");
+                return Err("队友治疗、护盾或总控制统计");
             }
             *target = Some(value);
         }
@@ -425,7 +457,6 @@ mod tests {
         let c = &mut fresh.participants[0].capture;
         c.total_heals_on_teammates = Some(0);
         c.total_damage_shielded_on_teammates = Some(45);
-        c.time_ccing_others = Some(8);
         c.total_time_crowd_control_dealt = Some(123);
         c.kills = Verified;
         let MergeResult::Enriched(result) = merge(&old, &fresh) else {
@@ -433,6 +464,12 @@ mod tests {
         };
         assert_eq!(result, fresh);
         assert!(!needs_backfill(&result));
+        assert_eq!(merge(&result, &old), MergeResult::Unchanged);
+        fresh.participants[0].capture.time_ccing_others = Some(8);
+        let MergeResult::ScoringChange(result) = merge(&result, &fresh) else {
+            panic!()
+        };
+        assert_eq!(result, fresh);
         assert_eq!(merge(&result, &old), MergeResult::Unchanged);
         fresh.participants[0].capture.time_ccing_others = Some(0);
         assert!(matches!(merge(&result, &fresh), MergeResult::Conflict(_)));

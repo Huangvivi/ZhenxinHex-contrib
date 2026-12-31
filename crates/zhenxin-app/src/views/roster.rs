@@ -4,6 +4,7 @@
 use crate::state::{LookupState, RosterState, SummonerSnapshot};
 use crate::theme::{DensityMetrics, Palette};
 use crate::ui::{badge_pill_sized, confidence_badge};
+use crate::views::match_detail::contribution_text;
 use crate::views::{action_btn, card, kda_average_text, section_title, ActionCb, StrCb};
 use gpui::component::input::{Input, InputState};
 use gpui::component::scroll::ScrollableElement as _;
@@ -15,7 +16,7 @@ use gpui::{
     ParentElement as _, StatefulInteractiveElement as _, Styled as _,
 };
 use std::collections::HashSet;
-use zhenxin_core::{PlayerProfile, PlayerRating, PlayerStats};
+use zhenxin_core::{is_v3, PlayerProfile, PlayerRating, PlayerStats};
 
 pub(crate) fn visible_standings<'a>(
     players: &'a [PlayerProfile],
@@ -42,6 +43,13 @@ pub(crate) fn visible_standings<'a>(
 
 pub(crate) fn last_rated_delta(rating: &PlayerRating) -> Option<i32> {
     (rating.games_count > 0).then_some(rating.last_delta)
+}
+
+pub(crate) fn streak_text(rating: &PlayerRating) -> String {
+    format!(
+        "当前连胜 {} 场 · 最高 {} 场 · 累计连胜奖励 {} 分",
+        rating.current_streak, rating.best_streak, rating.streak_points,
+    )
 }
 
 pub(crate) fn delta_display(delta: Option<i32>, palette: Palette) -> (String, Hsla) {
@@ -330,6 +338,7 @@ pub fn render_roster_view(
         );
     }
 
+    let v3 = is_v3(&roster.rule_version);
     let header = div()
         .px_3()
         .py(px(if density.is_compact { 6.0 } else { 9.0 }))
@@ -390,6 +399,7 @@ pub fn render_roster_view(
                 idx,
                 &roster.client_puuids,
                 p,
+                v3,
                 expanded,
                 selected,
                 palette,
@@ -441,6 +451,7 @@ pub fn render_roster_view(
                 idx,
                 &roster.client_puuids,
                 p,
+                v3,
                 expanded,
                 selected,
                 palette,
@@ -478,6 +489,7 @@ fn render_player_row(
     idx: usize,
     seen: &HashSet<String>,
     p: &PlayerProfile,
+    v3: bool,
     expanded: bool,
     selected: bool,
     palette: Palette,
@@ -487,10 +499,16 @@ fn render_player_row(
     let badge_fs = (density.fs_xs - 0.5).max(10.0);
     let (conf_label, conf_color) = confidence_badge(p.rating.confidence, palette);
     let is_formal = p.rating.rank.is_some();
-    let confidence_tip = format!(
-        "历史可信度 {:.1}% · {} 场计分对局\n不同对手阵容 {} 种 · 能力不确定性 σ {:.2}\n可信度用于确定胜负权重，不影响上榜资格。",
-        p.rating.history_confidence * 100.0, p.rating.games_count, p.rating.distinct_opponents, p.rating.sigma
+    let mut confidence_tip = format!(
+        "历史可信度 {:.1}% · {} 场计分对局\n不同对手阵容 {} 种 · 能力不确定性 σ {:.2}",
+        p.rating.history_confidence * 100.0,
+        p.rating.games_count,
+        p.rating.distinct_opponents,
+        p.rating.sigma
     );
+    if !v3 {
+        confidence_tip.push_str("\n可信度用于确定胜负权重，不影响上榜资格。");
+    }
     let (delta_text, delta_color) = delta_display(last_rated_delta(&p.rating), palette);
 
     let primary_acc = p
@@ -594,6 +612,29 @@ fn render_player_row(
                                 palette.text_muted,
                                 badge_fs,
                             ))
+                        })
+                        .when(v3, |el| {
+                            let tip =
+                                format!("{}\n奖励独立于能力、排名和分队。", streak_text(&p.rating));
+                            el.child(
+                                div()
+                                    .id((
+                                        if is_formal {
+                                            "ros-streak-f"
+                                        } else {
+                                            "ros-streak-p"
+                                        },
+                                        idx,
+                                    ))
+                                    .flex_shrink_0()
+                                    .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                                    .child(badge_pill_sized(
+                                        format!("连胜 {}", p.rating.current_streak),
+                                        palette.bg_elevated,
+                                        palette.text_secondary,
+                                        badge_fs,
+                                    )),
+                            )
                         }),
                 )
                 .child(
@@ -650,11 +691,7 @@ fn render_player_row(
                 .w(px(62.0))
                 .text_size(px(density.fs_sm))
                 .text_color(palette.text_primary)
-                .child(
-                    p.rating
-                        .average_contribution
-                        .map_or_else(|| "—".to_string(), |v| format!("{v:.1}")),
-                ),
+                .child(contribution_text(p.rating.average_contribution, v3)),
         )
         .child(
             div()

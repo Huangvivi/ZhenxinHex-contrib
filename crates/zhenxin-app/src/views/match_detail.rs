@@ -28,9 +28,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 use zhenxin_core::{
-    match_honors, Contribution, ContributionQuality, FieldQuality, IngestParticipant,
+    is_v3, match_honors, Contribution, ContributionQuality, FieldQuality, IngestParticipant,
     MatchDecision, MatchDetailResponse, MatchHonor, ParticipantRatingDelta, PlayerProfile,
-    RatingStatus, SkillEvent,
+    RatingStatus, SettlementV3, SkillEvent,
 };
 use zhenxin_lcu::{normalize_augment_mode, AugmentRarity, GameAssetCatalog};
 
@@ -45,16 +45,18 @@ pub(crate) fn status_badge(status: RatingStatus, palette: Palette, fs: f32) -> D
     badge_pill_sized(label, bg, fg, fs)
 }
 
-pub(crate) fn quality_label(quality: ContributionQuality) -> &'static str {
-    match quality {
-        ContributionQuality::Full => "悬停贡献或涨跌查看明细",
-        ContributionQuality::WithoutTurrets => "塔伤数据不全，双方均不计推塔项",
-        ContributionQuality::OutcomeOnly => "关键统计不全或冲突，仅计原胜负份额",
-        ContributionQuality::Unavailable => "暂无贡献评分",
+fn quality_label(quality: ContributionQuality, v3: bool) -> &'static str {
+    match (quality, v3) {
+        (ContributionQuality::Full, _) => "悬停贡献或涨跌查看明细",
+        (ContributionQuality::WithoutTurrets, true) => "双方停用塔伤项",
+        (ContributionQuality::WithoutTurrets, false) => "塔伤数据不全，双方均不计推塔项",
+        (ContributionQuality::OutcomeOnly, true) => "关键统计不足，仅分配共同胜负分池",
+        (ContributionQuality::OutcomeOnly, false) => "关键统计不全或冲突，仅计原胜负份额",
+        (ContributionQuality::Unavailable, _) => "暂无贡献评分",
     }
 }
 
-fn prediction_text(decision: &MatchDecision) -> String {
+fn prediction_text(decision: &MatchDecision, v3: bool) -> String {
     let Some(p) = decision
         .prediction
         .as_ref()
@@ -67,28 +69,32 @@ fn prediction_text(decision: &MatchDecision) -> String {
             reason
         };
     };
+    let win = format!(
+        "赛前胜率 蓝 {:.1}% / 红 {:.1}%",
+        p.blue_win_probability * 100.0,
+        (1.0 - p.blue_win_probability) * 100.0,
+    );
+    if v3 {
+        return format!("V3 · {win}");
+    }
     let personal = if decision.contribution_quality == ContributionQuality::OutcomeOnly {
         format!("个人 {:.1}% 停用", p.personal_weight * 100.0)
     } else {
         format!("个人 {:.1}%", p.personal_weight * 100.0)
     };
-    format!(
-        "赛前胜率 蓝 {:.1}% / 红 {:.1}% · {personal} / 胜负 {:.1}%",
-        p.blue_win_probability * 100.0,
-        (1.0 - p.blue_win_probability) * 100.0,
-        p.outcome_weight * 100.0,
-    )
+    format!("{win} · {personal} / 胜负 {:.1}%", p.outcome_weight * 100.0,)
 }
 
 fn decision_banner(
     detail: &MatchDetailResponse,
+    v3: bool,
     palette: Palette,
     fit: FitMetrics,
 ) -> impl gpui::IntoElement {
     let d = &detail.decision;
-    let summary = prediction_text(d);
+    let summary = prediction_text(d, v3);
     let quality = match d.status {
-        RatingStatus::Rated => quality_label(d.contribution_quality),
+        RatingStatus::Rated => quality_label(d.contribution_quality, v3),
         RatingStatus::Review => "尚未计分，等待审核",
         RatingStatus::Archived => "仅供复盘",
     };
@@ -98,15 +104,21 @@ fn decision_banner(
         .as_ref()
         .filter(|_| d.status == RatingStatus::Rated)
     {
-        tip.push_str(&format!(
-            "\n{summary}\n均衡系数 {:.2} · 历史可信度 {:.1}% · 重复分队系数 {:.2}",
-            p.balance_factor,
-            p.history_confidence * 100.0,
-            p.repeat_factor,
-        ));
+        tip.push_str(&format!("\n{summary}"));
+        if !v3 {
+            tip.push_str(&format!(
+                "\n均衡系数 {:.2} · 历史可信度 {:.1}% · 重复分队系数 {:.2}",
+                p.balance_factor,
+                p.history_confidence * 100.0,
+                p.repeat_factor,
+            ));
+        }
     }
     if !detail.run_id.is_empty() {
-        tip.push_str(&format!("\n评分批次 {}", detail.run_id));
+        tip.push_str(&format!(
+            "\n评分批次 {} · {}",
+            detail.run_id, detail.rule_version
+        ));
     }
     div()
         .id("mds-decision")
@@ -135,18 +147,70 @@ fn decision_banner(
         )
 }
 
-fn contribution_tip(c: Option<&Contribution>, quality: ContributionQuality) -> String {
+pub(crate) const V3_MEDAL_NOTE: &str = "MVP / SVP 按未取整的最终贡献分比较。";
+
+pub(crate) fn contribution_value(score: f64, v3: bool) -> String {
+    let decimals = if v3 { 2 } else { 1 };
+    format!("{score:.decimals$}")
+}
+
+pub(crate) fn contribution_text(score: Option<f64>, v3: bool) -> String {
+    score.map_or_else(|| "—".into(), |value| contribution_value(value, v3))
+}
+
+fn contribution_tip(c: Option<&Contribution>, decision: &MatchDecision, v3: bool) -> String {
+    let quality = decision.contribution_quality;
+    if quality == ContributionQuality::OutcomeOnly {
+        return quality_label(quality, v3).into();
+    }
     let Some(c) = c else {
-        return match quality {
-            ContributionQuality::OutcomeOnly => quality_label(quality).into(),
-            _ => "服务端未提供本场个人贡献分".into(),
-        };
+        return "服务端未提供本场个人贡献分".into();
     };
     let turrets = if quality == ContributionQuality::WithoutTurrets {
         "停用".to_string()
     } else {
         format!("{:+.3}", c.turrets)
     };
+    if let Some(fifth) = &c.v3 {
+        let control_missing = decision
+            .reason_codes
+            .iter()
+            .any(|c| c == "CONTROL_UNAVAILABLE");
+        let control = if control_missing {
+            "停用".into()
+        } else {
+            format!("{:+.3}", fifth.control)
+        };
+        let mut tip = format!(
+            "V3 贡献 {:.3} · 基础分 {:.3} · 综合原值 {:+.3}\n参团 {:+.3} · 阵亡项 {:+.3} · 塔伤 {turrets}\n资源修正输出 {:+.3} · 有效承压 {:+.3}（取较高项）\n控制 {control} · 低活跃 {:+.3}",
+            c.score, fifth.base_score, c.raw, c.participation, c.survival, c.output, c.frontline,
+            fifth.low_activity,
+        );
+        if let Some(e) = &fifth.evidence {
+            let engage = if control_missing {
+                "停用".into()
+            } else {
+                format!("{:+.3}", fifth.engage)
+            };
+            tip.push_str(&format!(
+                "\n交换减免 {:+.3} · 无交换修正 {:+.3}\n开团信号 {engage} · 支援信号 {:+.3}（取较高项）\n无交换阵亡 {} · 早期交换 {} · 净赚交换 {}\n交战 {}/{} 窗 · 推进 {}/{} 窗（个人/本队）\n事件奖励 +{:.3} · 末段扣分 {:.3}",
+                fifth.exchange_relief, fifth.no_trade_penalty, fifth.support,
+                e.untraded_deaths, e.early_trades, e.positive_trades, e.fights, e.team_fights,
+                e.pushes, e.team_pushes, fifth.event_bonus, fifth.late_penalty,
+            ));
+            if fifth.late_penalty > 0.0 {
+                tip.push_str("\n末段首死后无交换团灭，不作过错认定。");
+            }
+        } else {
+            tip.push_str("\n时间线未核验，交换、开团、支援、事件奖励与末段扣分停用。");
+        }
+        tip.push_str("\n事件奖励与末段扣分只影响贡献和奖章。\n");
+        tip.push_str(V3_MEDAL_NOTE);
+        return tip;
+    }
+    if v3 {
+        return format!("V3 贡献 {:.3} · 服务端未提供分项\n{V3_MEDAL_NOTE}", c.score);
+    }
     format!(
         "贡献 {:.1} · 综合原值 {:+.3}\n原始分项（未加权）\n参团 {:+.3} · 阵亡控制 {:+.3}\n输出 {:+.3} · 承压 {:+.3}（取较高项）\n推塔 {turrets}",
         c.score, c.raw, c.participation, c.survival, c.output, c.frontline,
@@ -241,18 +305,44 @@ fn resolved_identity<'a>(
     (id, name)
 }
 
+pub(crate) fn v3_settlement_text(v3: &SettlementV3, quality: ContributionQuality) -> String {
+    let adjustment = if quality == ContributionQuality::OutcomeOnly {
+        "个人调幅停用，不评奖".into()
+    } else {
+        format!(
+            "个人调幅 {:+.1}%（相对共同基准，取整前）",
+            v3.adjustment * 100.0
+        )
+    };
+    format!(
+        "共同基准 {:.2} 分 · 每队分池 {} 分\n{adjustment}\n当前连胜 {} 场 · 本场连胜奖励 +{} 分（独立于能力）",
+        v3.common_base, v3.team_pool, v3.streak, v3.streak_bonus,
+    )
+}
+
 fn delta_tip(
     ability: &AbilityDisplay<'_>,
     quality: ContributionQuality,
+    v3: bool,
     win: Option<bool>,
     missing_tip: &str,
 ) -> String {
     let Some(e) = ability.event else {
         return missing_tip.into();
     };
+    if let Some(fifth) = &e.v3 {
+        let settlement = v3_settlement_text(fifth, quality);
+        return format!(
+            "V3 · 胜负决定涨跌方向\n{settlement}\nμ {:.2} → {:.2} · σ {:.2} → {:.2}",
+            e.mu_before, e.mu_after, e.sigma_before, e.sigma_after,
+        );
+    }
+    if v3 {
+        return missing_tip.into();
+    }
     let (headline, personal) = if quality == ContributionQuality::OutcomeOnly {
         (
-            quality_label(quality),
+            quality_label(quality, v3),
             "个人项停用，不增加胜负权重".to_string(),
         )
     } else {
@@ -742,6 +832,7 @@ pub fn render_match_detail_stage(
 
     let badge_fs = fit.fs_badge;
     let decision = &detail.decision;
+    let v3 = is_v3(&detail.rule_version);
     let validity_badge = status_badge(decision.status, palette, badge_fs);
     let pending_publication = decision.reason_codes.iter().any(|r| r == "PENDING_HISTORY");
 
@@ -849,7 +940,7 @@ pub fn render_match_detail_stage(
         .flex()
         .flex_col()
         .gap(px(fit.section_gap))
-        .child(decision_banner(detail, palette, fit));
+        .child(decision_banner(detail, v3, palette, fit));
     if let Some(err) = detail_error {
         body = body.child(error_banner(err, palette, scaled_density));
     }
@@ -873,6 +964,7 @@ pub fn render_match_detail_stage(
             show_augments_col,
             fit,
             decision,
+            v3,
             &delta_map,
             &honors_by_slot,
             roster_players,
@@ -927,6 +1019,7 @@ fn render_team_block(
     has_augments: bool,
     fit: FitMetrics,
     decision: &MatchDecision,
+    v3: bool,
     delta_map: &HashMap<i32, &ParticipantRatingDelta>,
     honors_by_slot: &HashMap<i32, Vec<MatchHonor>>,
     roster_players: &[PlayerProfile],
@@ -1089,6 +1182,7 @@ fn render_team_block(
                 fit,
                 &totals,
                 decision,
+                v3,
                 delta,
                 honors_by_slot
                     .get(&p.participant_id)
@@ -1138,6 +1232,7 @@ fn render_participant_row(
     fit: FitMetrics,
     totals: &TeamTotals,
     decision: &MatchDecision,
+    v3: bool,
     delta: Option<&ParticipantRatingDelta>,
     honors: &[MatchHonor],
     roster_players: &[PlayerProfile],
@@ -1469,7 +1564,7 @@ fn render_participant_row(
         palette.text_primary
     };
     let score_tip = if decision.status == RatingStatus::Rated {
-        contribution_tip(contribution, quality)
+        contribution_tip(contribution, decision, v3)
     } else {
         "本场未计分，没有贡献评分或奖章".into()
     };
@@ -1490,7 +1585,10 @@ fn render_participant_row(
                 .text_size(px(fit.fs_base))
                 .font_weight(FontWeight::BOLD)
                 .text_color(score_color)
-                .child(contribution.map_or_else(|| "—".into(), |s| format!("{:.1}", s.score))),
+                .child(contribution.map_or_else(
+                    || "—".into(),
+                    |s| contribution_value(s.score, v3 || s.v3.is_some()),
+                )),
         )
         .child(
             div()
@@ -1618,6 +1716,7 @@ fn render_participant_row(
     let change_tip = delta_tip(
         &ability,
         quality,
+        v3,
         cap.win.available().then_some(p.win),
         missing_tip,
     );
@@ -1963,7 +2062,7 @@ fn format_k(val: i64) -> String {
 mod tests {
     use super::*;
     use crate::config::UiDensity;
-    use zhenxin_core::{MatchPrediction, PlayerAccount};
+    use zhenxin_core::{CombatEvidence, ContributionV3, MatchPrediction, PlayerAccount};
 
     #[test]
     fn outcome_only_retains_pre_game_weights_and_hides_personal_signal() {
@@ -1978,7 +2077,7 @@ mod tests {
             }),
             ..Default::default()
         };
-        let text = prediction_text(&d);
+        let text = prediction_text(&d, false);
         assert!(text.contains("蓝 60.0% / 红 40.0%"));
         assert!(text.contains("个人 55.0% 停用 / 胜负 45.0%"));
         let entry = ParticipantRatingDelta {
@@ -1986,7 +2085,7 @@ mod tests {
             ..Default::default()
         };
         let ability = visible_ability(Some(&entry), d.status, true);
-        let text = delta_tip(&ability, d.contribution_quality, Some(false), "");
+        let text = delta_tip(&ability, d.contribution_quality, false, Some(false), "");
         assert!(text.contains("个人项停用"));
         assert!(!text.contains("符合赛前预期"));
     }
@@ -1999,7 +2098,11 @@ mod tests {
             participation: -0.123,
             ..Default::default()
         };
-        let tip = contribution_tip(Some(&c), ContributionQuality::WithoutTurrets);
+        let decision = MatchDecision {
+            contribution_quality: ContributionQuality::WithoutTurrets,
+            ..Default::default()
+        };
+        let tip = contribution_tip(Some(&c), &decision, false);
         assert!(tip.contains("贡献 8.1 · 综合原值 +0.272"));
         assert!(tip.contains("参团 -0.123"));
         assert!(tip.contains("推塔 停用"));
@@ -2013,14 +2116,153 @@ mod tests {
             ..Default::default()
         };
         let ability = visible_ability(Some(&entry), RatingStatus::Rated, true);
-        let tip = delta_tip(&ability, ContributionQuality::Full, Some(false), "");
+        let tip = delta_tip(&ability, ContributionQuality::Full, false, Some(false), "");
         assert!(tip.contains("败方加分") && tip.contains("+23.10") && tip.contains("-15.20"));
         entry.delta = Some(-2);
         let ability = visible_ability(Some(&entry), RatingStatus::Rated, true);
         assert!(
-            delta_tip(&ability, ContributionQuality::Full, Some(true), "").contains("胜方扣分")
+            delta_tip(&ability, ContributionQuality::Full, false, Some(true), "")
+                .contains("胜方扣分")
         );
-        assert!(!delta_tip(&ability, ContributionQuality::Full, None, "").contains("胜方扣分"));
+        assert!(
+            !delta_tip(&ability, ContributionQuality::Full, false, None, "").contains("胜方扣分")
+        );
+    }
+
+    #[test]
+    fn v3_contribution_distinguishes_unknown_timeline_from_verified_zero() {
+        let mut decision = MatchDecision {
+            contribution_quality: ContributionQuality::WithoutTurrets,
+            reason_codes: vec!["CONTROL_UNAVAILABLE".into()],
+            ..Default::default()
+        };
+        let mut c = Contribution {
+            score: 8.51,
+            raw: 0.123,
+            v3: Some(ContributionV3 {
+                base_score: 8.53,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let tip = contribution_tip(Some(&c), &decision, true);
+        assert!(tip.contains("V3 贡献 8.510 · 基础分 8.530 · 综合原值 +0.123"));
+        assert!(tip.contains("控制 停用") && tip.contains("塔伤 停用"));
+        assert!(tip.contains("时间线未核验"));
+        assert!(!tip.contains("无交换阵亡 0") && !tip.contains("未加权"));
+        let v3 = c.v3.as_mut().unwrap();
+        v3.evidence = Some(CombatEvidence {
+            fights: 2,
+            team_fights: 3,
+            pushes: 1,
+            team_pushes: 2,
+            ..Default::default()
+        });
+        v3.event_bonus = 0.18;
+        v3.late_penalty = 0.35;
+        let tip = contribution_tip(Some(&c), &decision, true);
+        assert!(tip.contains("无交换阵亡 0") && tip.contains("开团信号 停用"));
+        assert!(tip.contains("交战 2/3 窗 · 推进 1/2 窗"));
+        assert!(tip.contains("事件奖励 +0.180 · 末段扣分 0.350"));
+        assert!(tip.contains("末段首死后无交换团灭，不作过错认定"));
+        assert!(tip.contains(V3_MEDAL_NOTE));
+        c.v3 = None;
+        assert_eq!(
+            contribution_tip(Some(&c), &decision, true),
+            format!("V3 贡献 8.510 · 服务端未提供分项\n{V3_MEDAL_NOTE}")
+        );
+        decision.contribution_quality = ContributionQuality::OutcomeOnly;
+        assert!(contribution_tip(None, &decision, true).contains("共同胜负分池"));
+    }
+
+    #[test]
+    fn v3_display_precision_never_changes_the_published_medal() {
+        assert_eq!(
+            [6.974, 6.923, 6.891].map(|n| contribution_text(Some(n), true)),
+            ["6.97", "6.92", "6.89"]
+        );
+        assert_eq!(contribution_text(Some(6.974), false), "7.0");
+        assert_eq!(contribution_text(None, true), "—");
+
+        let winner = Contribution {
+            score: 6.974,
+            badge: Some("MVP".into()),
+            ..Default::default()
+        };
+        let other = Contribution {
+            score: 6.973,
+            ..Default::default()
+        };
+        assert_eq!(
+            contribution_value(winner.score, true),
+            contribution_value(other.score, true)
+        );
+        assert_eq!(medal(Some(&winner)), Some("MVP"));
+        assert_eq!(medal(Some(&other)), None);
+    }
+
+    #[test]
+    fn v3_uses_published_adjustment_and_never_shows_legacy_weights_or_residuals() {
+        let decision = MatchDecision {
+            status: RatingStatus::Rated,
+            prediction: Some(MatchPrediction {
+                blue_win_probability: 0.6,
+                outcome_weight: 0.45,
+                personal_weight: 0.55,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            prediction_text(&decision, true),
+            "V3 · 赛前胜率 蓝 60.0% / 红 40.0%"
+        );
+        let mut event = SkillEvent {
+            personal_delta: 23.1,
+            v3: Some(SettlementV3 {
+                common_base: 25.4,
+                team_pool: 127,
+                adjustment: -0.125,
+                streak: 7,
+                streak_bonus: 6,
+            }),
+            ..Default::default()
+        };
+        let ability = AbilityDisplay {
+            event: Some(&event),
+            delta: Some(17),
+            ..Default::default()
+        };
+        let tip = delta_tip(
+            &ability,
+            ContributionQuality::Full,
+            true,
+            Some(false),
+            "无明细",
+        );
+        assert!(tip.contains("共同基准 25.40 分 · 每队分池 127 分"));
+        assert!(tip.contains("个人调幅 -12.5%") && tip.contains("本场连胜奖励 +6 分"));
+        for legacy in ["败方加分", "残差", "+23.10"] {
+            assert!(!tip.contains(legacy));
+        }
+        let tip = delta_tip(
+            &ability,
+            ContributionQuality::OutcomeOnly,
+            true,
+            None,
+            "无明细",
+        );
+        assert!(tip.contains("个人调幅停用，不评奖"));
+        assert!(!tip.contains("-12.5%"));
+        event.v3 = None;
+        let ability = AbilityDisplay {
+            event: Some(&event),
+            ..Default::default()
+        };
+        assert_eq!(
+            delta_tip(&ability, ContributionQuality::Full, true, None, "无明细"),
+            "无明细"
+        );
     }
 
     #[test]

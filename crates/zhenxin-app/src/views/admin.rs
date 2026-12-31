@@ -1,11 +1,12 @@
 //! 管理工作台。所有评分、排名与判定差异直接展示服务端结果。
 use crate::admin_v2::{
-    fields, has_reason, is_v2, stable_guest_puuid, unique_slot, Action, Change, Focus, Game, Tab,
-    RULE_LABELS,
+    editable_rule, fields, has_reason, stable_guest_puuid, unique_slot, Action, Change, Focus,
+    Game, Tab, RULE_LABELS,
 };
 use crate::state::{LookupState, RosterState};
 use crate::theme::{DensityMetrics, Palette};
 use crate::ui::{badge_pill_sized, format_duration, format_timestamp};
+use crate::views::match_detail::v3_settlement_text;
 use crate::views::{action_btn, card, section_title, ActionCb, StrBoolCb, StrCb, StrPairCb};
 use crate::ZhenxinApp;
 use gpui::component::input::{Input, InputState};
@@ -16,8 +17,8 @@ use gpui::{
 };
 use std::rc::Rc;
 use zhenxin_core::{
-    ContributionQuality, MatchDetailResponse, ParticipantRatingDelta, PlayerProfile, RatingRun,
-    RatingStatus, RunDiff, ScoringConfig,
+    is_v3, rule_algorithm, ContributionQuality, MatchDetailResponse, ParticipantRatingDelta,
+    PlayerProfile, RatingAlgorithm, RatingRun, RatingStatus, RunDiff, ScoringConfig,
 };
 
 type Dispatch = Rc<dyn Fn(Action, &mut Window, &mut App)>;
@@ -128,12 +129,16 @@ pub(crate) fn render(
 }
 
 fn rule_text(c: &ScoringConfig) -> String {
-    RULE_LABELS
+    if c.algorithm == RatingAlgorithm::V3 {
+        return format!("V3 第五版 · 最短时长 {} 秒", c.min_duration_secs);
+    }
+    let values = RULE_LABELS
         .iter()
         .zip(fields(c))
         .map(|(label, v)| format!("{label} {v}"))
         .collect::<Vec<_>>()
-        .join(" · ")
+        .join(" · ");
+    format!("V2 · {values}")
 }
 
 fn run_status(r: &RatingRun) -> &str {
@@ -176,6 +181,7 @@ fn seat_rating(detail: &MatchDetailResponse, slot: i32) -> Option<&ParticipantRa
 fn ability_lines(
     seat: Option<&ParticipantRatingDelta>,
     quality: ContributionQuality,
+    v3: bool,
 ) -> [String; 2] {
     let missing = || "—".to_owned();
     let score = |value: Option<i32>| value.map_or_else(missing, |n| n.to_string());
@@ -191,6 +197,17 @@ fn ability_lines(
             e.mu_before, e.mu_after, e.sigma_before, e.sigma_after
         )
     });
+    let summary = format!("展示分 {before} → {after} · 涨跌 {delta} · 能力事件 {state}");
+    let fifth = event.and_then(|e| e.v3.as_ref());
+    if v3 || fifth.is_some() {
+        return [
+            summary,
+            fifth.map_or_else(
+                || "服务端未提供 V3 结算明细".into(),
+                |fifth| v3_settlement_text(fifth, quality).replace('\n', " · "),
+            ),
+        ];
+    }
     let personal = event
         .filter(|_| quality != ContributionQuality::OutcomeOnly)
         .map_or_else(missing, |e| {
@@ -206,7 +223,7 @@ fn ability_lines(
         )
     });
     [
-        format!("展示分 {before} → {after} · 涨跌 {delta} · 能力事件 {state}"),
+        summary,
         format!("结算分项（未限幅、未取整）：个人 {personal}　胜负 {outcome}"),
     ]
 }
@@ -306,8 +323,25 @@ impl Workbench<'_> {
     }
     fn confirmation(&self, change: &Change) -> Div {
         let mut panel = self.panel("核对操作").child(change.label());
-        if let Change::Start(Some(cfg)) = change {
+        if let Change::Start(Some(cfg)) | Change::StartV3(cfg) = change {
             panel = panel.child(self.muted(rule_text(cfg)));
+        }
+        if matches!(
+            change,
+            Change::Start(_) | Change::StartV3(_) | Change::Publish(_) | Change::Rollback(_)
+        ) {
+            panel = panel.child(self.muted("此操作需要支持评分协议 3 的服务端。"));
+        }
+        if let Change::Rollback(id) = change {
+            if let Some(f) = self
+                .app
+                .admin_v2
+                .focus
+                .as_ref()
+                .filter(|f| f.rollback_target(id))
+            {
+                panel = panel.child(self.muted(format!("目标规则 {}", f.run.rule_version)));
+            }
         }
         if let Change::Publish(id) = change {
             if let Some(f) = self
@@ -363,7 +397,7 @@ impl Workbench<'_> {
         let label = match change {
             Change::Publish(_) => "确认发布",
             Change::Rollback(_) => "生成回退候选",
-            Change::Start(_) => "确认试算",
+            Change::Start(_) | Change::StartV3(_) => "确认试算",
             Change::Delete(..) => "确认删除",
             Change::Unbind(..) => "确认解绑",
             _ => "提交候选",
@@ -382,7 +416,7 @@ impl Workbench<'_> {
         self.panel("历史试算与发布")
             .child(
                 self.muted(
-                    "服务端会合并待发布的规则、名单和对局修订，重新计算历史。若要调整参数，请进入评分规则。",
+                    "服务端会合并待发布的名单和对局修订。V3 快捷试算沿用生效规则的最短时长；如需调整，请使用评分规则草稿。",
                 ),
             )
             .child(
@@ -391,6 +425,11 @@ impl Workbench<'_> {
                         "adm-start",
                         "创建历史试算",
                         Action::Ask(Change::Start(None)),
+                    ))
+                    .child(self.btn(
+                        "adm-start-v3",
+                        "试算 V3 第五版",
+                        Action::PrepareV3,
                     ))
                     .child(self.pager(runs.len())),
             )
@@ -430,9 +469,8 @@ impl Workbench<'_> {
         if let Some(err) = &r.error {
             panel = panel.child(div().text_color(self.p.red).child(err.clone()));
         }
-        if !is_v2(&r.rule_version) {
-            return panel
-                .child(self.warn("V1 历史快照只读，不能直接回退或发布。请使用 V2 规则重新试算。"));
+        if rule_algorithm(&r.rule_version).is_none() {
+            return panel.child(self.warn("仅 V2 和 V3 批次支持发布与回退。V1 历史快照只读。"));
         }
         if f.pending() {
             return panel
@@ -450,7 +488,7 @@ impl Workbench<'_> {
                         Action::Ask(Change::Rollback(r.id.clone())),
                     ))
                     .child(self.muted(
-                        "有新增战报、名单或待发布修订时，可能仅恢复规则。请以新候选差异为准。",
+                        "有新增战报或未决变更时，按最新已批准输入重放目标规则。回退候选须另行发布。",
                     )),
             );
         }
@@ -464,6 +502,8 @@ impl Workbench<'_> {
                     "核对并发布",
                     Action::Ask(Change::Publish(r.id.clone())),
                 )));
+            } else if r.status == "ready" && is_v3(&r.rule_version) && diff.v3.is_none() {
+                panel = panel.child(self.warn("缺少 V3 覆盖数据，请刷新此批次后核对。"));
             }
         } else if !f.can_preview() {
             panel = panel.child(self.muted("此历史快照无可比较的前序批次。"));
@@ -484,6 +524,7 @@ impl Workbench<'_> {
                 d.players.len(),
                 d.matches.len()
             )))
+            .when_some(v3_coverage_text(d), |row, text| row.child(self.muted(text)))
     }
     fn differences(&self, d: &RunDiff) -> Div {
         let len = d.players.len() + d.matches.len();
@@ -506,15 +547,22 @@ impl Workbench<'_> {
                         "{} → {} 分（{delta:+}）",
                         c.before_score, c.after_score
                     ));
-                list = list.child(self.line().child(row).child(self.muted(format!(
-                    "场次 {} → {}　 MVP {} → {}　 SVP {} → {}",
+                let mut details = format!(
+                    "场次 {} → {} · MVP {} → {} · SVP {} → {}",
                     c.before_games,
                     c.after_games,
                     c.before_mvp,
                     c.after_mvp,
                     c.before_svp,
                     c.after_svp
-                ))));
+                );
+                if d.v3.is_some() || c.before_streak_points != c.after_streak_points {
+                    details.push_str(&format!(
+                        " · 连胜奖励 {} → {} 分",
+                        c.before_streak_points, c.after_streak_points
+                    ));
+                }
+                list = list.child(self.line().child(row).child(self.muted(details)));
             } else {
                 let m = &d.matches[i - d.players.len()];
                 list = list.child(
@@ -535,6 +583,15 @@ impl Workbench<'_> {
         list
     }
 }
+
+fn v3_coverage_text(diff: &RunDiff) -> Option<String> {
+    let v3 = diff.v3.as_ref()?;
+    Some(format!(
+        "V3 候选覆盖：计分 {} 场 · 时间线 {} 场 · 控制 {} 场 · 仅胜负 {} 场 · 末段扣分 {} 次",
+        v3.rated, v3.timeline, v3.control, v3.outcome_only, v3.late_penalties,
+    ))
+}
+
 impl Workbench<'_> {
     fn rules(&self) -> Div {
         let s = &self.app.admin_v2;
@@ -542,32 +599,52 @@ impl Workbench<'_> {
         if rules.is_empty() {
             return self.panel("未取得规则版本，请刷新后再编辑");
         }
+        let v3 = s.draft_algorithm() == RatingAlgorithm::V3;
         let inputs = RULE_LABELS
             .into_iter()
+            .take(if v3 { 1 } else { RULE_LABELS.len() })
             .zip(&s.inputs)
             .map(|(label, input)| cfg_field(label, input, 106.0, self.p, self.d));
         let controls = self
             .row()
-            .child(self.primary("adm-draft", "按草稿试算", Action::EditRun))
+            .child(self.primary(
+                "adm-draft",
+                if v3 {
+                    "按 V3 第五版试算"
+                } else {
+                    "按 V2 试算"
+                },
+                Action::EditRun,
+            ))
             .child(self.btn(
                 "adm-default",
                 "填入 V2 默认值",
                 Action::LoadRule(ScoringConfig::default()),
+            ))
+            .child(self.btn(
+                "adm-default-v3",
+                "填入 V3 第五版默认值",
+                Action::LoadRule(ScoringConfig::v3()),
             ));
         let versions = self.items(rules).map(|(i, r)| {
             let mut line = self
                 .row()
                 .child(r.id.clone())
                 .when(r.active, |el| el.child(self.badge("当前生效")));
-            if !is_v2(&r.id) {
+            if rule_algorithm(&r.id).is_none() {
                 let legacy = format!(
                     "历史时长门槛 {} 秒 · 名单 {} 人 · 展示基准 {}",
                     r.config.min_duration_secs, r.config.min_roster_matches, r.config.display_base
                 );
                 return self
                     .line()
-                    .child(line.child(self.warn("V1 只读")))
+                    .child(line.child(self.warn("历史规则只读")))
                     .child(self.muted(legacy));
+            }
+            if !editable_rule(r) {
+                return self
+                    .line()
+                    .child(line.child(self.warn("规则配置无效，不可载入")));
             }
             line = line.child(self.btn(
                 ("adm-load-rule", i),
@@ -578,16 +655,24 @@ impl Workbench<'_> {
                 .child(line)
                 .child(self.muted(rule_text(&r.config)))
         });
-        let thresholds = "自动认定名单门槛为两边各 3 人，时长至少 420 秒。胜负份额取决于赛前均衡度、历史和重复阵容，个人份额取其余部分。";
-        let help = "胜负上下限填 0.30 至 0.50 的小数。试算会保存待发布规则；刷新表单会重新载入生效规则，若仍在 V1 则填入 V2 默认值。";
-        self.panel("V2 规则草稿")
-            .child(self.muted(thresholds))
-            .child(self.muted(help))
-            .child(self.row().children(inputs))
-            .child(controls)
-            .child(section_title("规则版本", self.p, self.d))
-            .child(self.pager(rules.len()))
-            .children(versions)
+        let help = if v3 {
+            "仅可调整最短时长。胜负决定涨跌方向，基础贡献调节同队分配；连胜奖励独立。"
+        } else {
+            "胜负上下限填 0.30 至 0.50 的小数。胜负份额取决于赛前均衡度、历史和重复阵容。"
+        };
+        self.panel(if v3 {
+            "V3 第五版规则草稿"
+        } else {
+            "V2 规则草稿"
+        })
+        .child(self.muted("自动认定名单门槛为两边各 3 人，时长至少 420 秒。"))
+        .child(self.muted(help))
+        .child(self.muted("试算不会切换正式榜。刷新会重新载入当前生效规则。"))
+        .child(self.row().children(inputs))
+        .child(controls)
+        .child(section_title("规则版本", self.p, self.d))
+        .child(self.pager(rules.len()))
+        .children(versions)
     }
     fn reviews(&self) -> Div {
         let s = &self.app.admin_v2;
@@ -711,7 +796,11 @@ impl Workbench<'_> {
                     )
                 })
                 .unwrap_or_else(|| "暂无已发布身份".to_string());
-            let [ability, breakdown] = ability_lines(seat, d.decision.contribution_quality);
+            let [ability, breakdown] = ability_lines(
+                seat,
+                d.decision.contribution_quality,
+                is_v3(&d.rule_version),
+            );
             let mut line = self
                 .line()
                 .child(
@@ -1433,23 +1522,26 @@ mod tests {
             let slot = p.participant_id;
             let seat = seat_rating(&detail, slot).unwrap();
             assert_eq!(seat.is_roster_member, slot < 9);
-            let [summary, split] = ability_lines(Some(seat), ContributionQuality::Full);
+            let [summary, split] = ability_lines(Some(seat), ContributionQuality::Full, false);
             assert!(summary.contains(&format!("1500 → {} · 涨跌 +0", 1500 + slot)));
             assert!(summary.contains("μ 25.00 →"));
             assert!(split.contains("个人 -1.25 分"));
             assert!(split.contains("胜负 +2.00 分"));
         }
-        let [_, outcome_only] =
-            ability_lines(seat_rating(&detail, 10), ContributionQuality::OutcomeOnly);
+        let [_, outcome_only] = ability_lines(
+            seat_rating(&detail, 10),
+            ContributionQuality::OutcomeOnly,
+            false,
+        );
         assert!(outcome_only.contains("个人 —"));
         assert!(outcome_only.contains("胜负 +2.00 分"));
         detail.deltas[0].event = None;
         let [no_event, missing_split] =
-            ability_lines(seat_rating(&detail, 10), ContributionQuality::Full);
+            ability_lines(seat_rating(&detail, 10), ContributionQuality::Full, false);
         assert!(no_event.contains("涨跌 +0 · 能力事件 —"));
         assert!(missing_split.contains("个人 —　胜负 —"));
         assert_eq!(
-            ability_lines(seat_rating(&detail, 11), ContributionQuality::Full)[0],
+            ability_lines(seat_rating(&detail, 11), ContributionQuality::Full, false)[0],
             "展示分 — → — · 涨跌 — · 能力事件 —"
         );
         detail.deltas.push(ParticipantRatingDelta {
@@ -1457,5 +1549,33 @@ mod tests {
             ..Default::default()
         });
         assert!(seat_rating(&detail, 10).is_none());
+    }
+
+    #[test]
+    fn v3_preview_shows_supplied_coverage_and_rule_text_has_no_weights() {
+        use zhenxin_core::V3Coverage;
+
+        let mut diff = RunDiff::default();
+        assert!(v3_coverage_text(&diff).is_none());
+        diff.v3 = Some(V3Coverage {
+            rated: 12,
+            timeline: 9,
+            control: 7,
+            outcome_only: 2,
+            late_penalties: 1,
+        });
+        assert_eq!(
+            v3_coverage_text(&diff).unwrap(),
+            "V3 候选覆盖：计分 12 场 · 时间线 9 场 · 控制 7 场 · 仅胜负 2 场 · 末段扣分 1 次"
+        );
+        assert_eq!(
+            rule_text(&ScoringConfig::v3()),
+            "V3 第五版 · 最短时长 420 秒"
+        );
+        assert!(rule_text(&ScoringConfig::default()).contains("胜负下限"));
+        assert_eq!(
+            ability_lines(None, ContributionQuality::OutcomeOnly, true)[1],
+            "服务端未提供 V3 结算明细"
+        );
     }
 }

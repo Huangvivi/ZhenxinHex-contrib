@@ -6,7 +6,10 @@ use crate::{
     scoring::ReplayOutput,
 };
 use rusqlite::{params, Connection, OptionalExtension, Row};
-use zhenxin_core::{RatingRuleVersion, RatingRun, RunDiff, ScoringConfig};
+use zhenxin_core::{
+    ContributionQuality, RatingAlgorithm, RatingRuleVersion, RatingRun, RatingStatus, RunDiff,
+    ScoringConfig, V3Coverage, RATING_PROTOCOL,
+};
 
 const RUN_SQL:&str="SELECT r.id,r.status,r.parent_id,r.rule_version,r.created_at,r.reason,r.error,r.id=p.active_run_id FROM rating_runs r CROSS JOIN rating_publications p";
 
@@ -132,12 +135,63 @@ impl Job {
                 params![self.id, current.id],
             )?;
         }
-        let changes = publication::comparison(db, &current.id, &self.id)?;
+        let mut changes = publication::comparison(db, &current.id, &self.id)?;
+        if self.config.algorithm == RatingAlgorithm::V3 {
+            changes.v3 = Some(coverage(output));
+        }
         db.execute(
             "UPDATE rating_runs SET status='ready',diff_json=?1,finished_at=?2 WHERE id=?3",
             params![serde_json::to_string(&changes)?, now(), self.id],
         )?;
         Ok(())
+    }
+}
+
+/// 覆盖率按实际启用分项的计分局统计，不能把仅胜负局算成控制或时间线样本。
+fn coverage(output: &ReplayOutput) -> V3Coverage {
+    let mut result = V3Coverage::default();
+    for game in &output.games {
+        if game.decision.status != RatingStatus::Rated {
+            continue;
+        }
+        result.rated += 1;
+        if game.decision.contribution_quality == ContributionQuality::OutcomeOnly {
+            result.outcome_only += 1;
+            continue;
+        }
+        let enabled = |code| {
+            !game
+                .decision
+                .reason_codes
+                .iter()
+                .any(|reason| reason == code)
+        };
+        result.timeline += usize::from(enabled("TIMELINE_UNAVAILABLE"));
+        result.control += usize::from(enabled("CONTROL_UNAVAILABLE"));
+        result.late_penalties += game
+            .deltas
+            .iter()
+            .filter_map(|d| d.contribution.as_ref()?.v3.as_ref())
+            .filter(|c| c.late_penalty > 0.0)
+            .count();
+    }
+    result
+}
+
+/// 旧客户端会忽略算法字段，不能让它把 V3 草案或正式榜当成 V2 覆盖。
+/// 在写事务内校验，避免校验后、暂存前正式规则已切换。
+fn check_protocol(db: &Connection, protocol: Option<u32>, target_v3: bool) -> Result<()> {
+    match protocol {
+        Some(RATING_PROTOCOL) => Ok(()),
+        None if !target_v3
+            && db::scoring(db)?.algorithm == RatingAlgorithm::V2
+            && publication::candidate_config(db)?.algorithm == RatingAlgorithm::V2 =>
+        {
+            Ok(())
+        }
+        _ => Err(ApiError::Bad(
+            "请使用支持评分 V3 的管理端（ratingProtocol: 3）".into(),
+        )),
     }
 }
 
@@ -174,12 +228,22 @@ pub async fn queue(
     reason: String,
     config: Option<ScoringConfig>,
     rollback: Option<String>,
+    protocol: Option<u32>,
 ) -> Result<RatingRun> {
     let (job, queued) = db
         .run(move |c| {
             let job = if let Some(id) = rollback {
-                rollback_job(c, id, &reason)?
+                let job = rollback_job(c, id, &reason)?;
+                check_protocol(c, protocol, job.config.algorithm == RatingAlgorithm::V3)?;
+                job
             } else {
+                check_protocol(
+                    c,
+                    protocol,
+                    config
+                        .as_ref()
+                        .is_some_and(|cfg| cfg.algorithm == RatingAlgorithm::V3),
+                )?;
                 if let Some(cfg) = config {
                     cfg.validate().map_err(ApiError::Bad)?;
                     publication::stage(c, Change::Rules(cfg), "admin", &reason)?;
@@ -239,7 +303,18 @@ async fn execute(db: &Database, job: Job) -> Result<()> {
     db.run(move |c| job.finish(c, &input, &output)).await
 }
 
-pub fn publish(db: &Connection, id: &str, reason: &str) -> Result<RatingRun> {
+pub fn publish(
+    db: &Connection,
+    id: &str,
+    reason: &str,
+    protocol: Option<u32>,
+) -> Result<RatingRun> {
+    let rule = get(db, id)?.rule_version;
+    check_protocol(
+        db,
+        protocol,
+        db::rule(db, &rule)?.algorithm == RatingAlgorithm::V3,
+    )?;
     publication::activate(db, id, reason)?;
     get(db, id)
 }
